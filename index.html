@@ -101,6 +101,50 @@
     </div>
   </div>
 
+  <!-- 通话：选择通话方式 -->
+  <div id="callMenu" class="sheet hidden">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <b id="callMenuTitle">通话</b>
+        <button id="callMenuClose" class="icon-btn" title="关闭">✕</button>
+      </div>
+      <div class="sheet-body">
+        <button id="callVoiceBtn" class="btn call-choice">📞 语音通话</button>
+        <button id="callVideoBtn" class="btn call-choice">🎥 视频通话</button>
+        <p class="muted small">对方需要正打开本页面才能接听；手机锁屏或切到后台可能导致通话中断。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通话界面 -->
+  <div id="callView" class="call-view hidden">
+    <div class="call-stage">
+      <video id="remoteScreen" class="call-main hidden" autoplay playsinline muted></video>
+      <video id="remoteVideo" class="call-main invisible" autoplay playsinline></video>
+      <div id="callAvatar" class="call-avatar">
+        <div class="avatar-icon">👤</div>
+        <div id="callPeerName"></div>
+      </div>
+      <video id="localVideo" class="call-local hidden" autoplay playsinline muted></video>
+    </div>
+    <div class="call-top">
+      <div id="callPeerTitle"></div>
+      <div id="callStatus"></div>
+      <button id="callUnmute" class="btn small hidden">🔈 点击开启声音</button>
+    </div>
+    <div id="callIncoming" class="call-bar hidden">
+      <button id="rejectBtn" class="call-btn danger"><span class="ico hang">📞</span><span>拒绝</span></button>
+      <button id="acceptBtn" class="call-btn accept"><span class="ico">📞</span><span>接听</span></button>
+    </div>
+    <div id="callControls" class="call-bar">
+      <button id="micBtn" class="call-btn"><span class="ico">🎤</span><span class="lbl">静音</span></button>
+      <button id="camBtn" class="call-btn"><span class="ico">📷</span><span class="lbl">关摄像头</span></button>
+      <button id="flipBtn" class="call-btn"><span class="ico">🔄</span><span class="lbl">翻转</span></button>
+      <button id="screenBtn" class="call-btn"><span class="ico">🖥️</span><span class="lbl">共享屏幕</span></button>
+      <button id="hangupBtn" class="call-btn danger"><span class="ico hang">📞</span><span class="lbl">挂断</span></button>
+    </div>
+  </div>
+
   <!-- 预览器 -->
   <div id="viewer" class="viewer hidden">
     <div class="viewer-bar">
