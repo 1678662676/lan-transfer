@@ -153,7 +153,7 @@ function readStore (k) { try { return localStorage.getItem(k) } catch { return n
 function writeStore (k, v) { try { localStorage.setItem(k, v) } catch { /* 隐私模式下忽略 */ } }
 
 // ===== 文件类型 =====
-const KIND_ICON = { image: '🖼️', video: '🎬', audio: '🎵', pdf: '📕', text: '📄', archive: '🗜️', doc: '📘', apk: '📦', other: '📎' }
+const KIND_ICON = { image: '🖼️', video: '🎬', audio: '🎵', pdf: '📕', text: '📄', archive: '📦', doc: '📘', apk: '📲', other: '📎' }
 const PREVIEWABLE = new Set(['image', 'video', 'audio', 'pdf', 'text'])
 const TEXT_EXT = /\.(txt|md|log|json|csv|tsv|xml|ya?ml|ini|conf|cfg|toml|js|mjs|ts|py|java|kt|c|cc|cpp|h|hpp|cs|go|rs|sh|bat|ps1|sql|html?|css|vue)$/i
 
