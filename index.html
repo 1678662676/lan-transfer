@@ -69,7 +69,35 @@
   </main>
 
   <div id="toast" class="toast hidden"></div>
+  <div id="bootError" class="boot-error hidden"></div>
 
-  <script type="module" src="app.js"></script>
+  <!-- 普通脚本：在模块脚本失败、浏览器过旧时也能把原因显示在页面上 -->
+  <script>
+    (function () {
+      var started = false
+      function show (msg) {
+        var box = document.getElementById('bootError')
+        box.textContent = '页面加载失败：' + msg + '\n浏览器：' + navigator.userAgent
+        box.className = 'boot-error'
+      }
+      window.setBootStep = function (msg) {
+        started = true
+        var hint = document.getElementById('connHint')
+        if (hint && msg) hint.textContent = msg
+      }
+      window.showBootError = show
+      window.addEventListener('error', function (e) {
+        show((e.error && e.error.message) || e.message || '脚本错误')
+      })
+      window.addEventListener('unhandledrejection', function (e) {
+        var r = e.reason
+        show((r && r.message) || String(r))
+      })
+      setTimeout(function () {
+        if (!started) show('脚本 15 秒内未运行。可能是浏览器版本过旧（如微信、QQ 内置浏览器），请用系统浏览器打开')
+      }, 15000)
+    })()
+  </script>
+  <script type="module" src="app.js" onerror="showBootError('app.js 下载失败，请检查网络后刷新')"></script>
 </body>
 </html>

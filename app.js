@@ -1,6 +1,29 @@
 // 传输工具：纯静态网页，浏览器之间通过 WebRTC 点对点传输文字和文件
 // 信令借助 Trystero 默认的公共 Nostr 中继，只交换加密后的连接信息，数据不经过中继
-import { joinRoom } from 'https://esm.run/trystero@0.27.0'
+
+// 依赖从多个 CDN 依次尝试，避免某个 CDN 在部分网络下不可达导致整页不可用
+const TRYSTERO_URLS = [
+  'https://esm.run/trystero@0.27.0',
+  'https://cdn.jsdelivr.net/npm/trystero@0.27.0/+esm',
+  'https://esm.sh/trystero@0.27.0'
+]
+const QR_URLS = [
+  'https://esm.run/qrcode-generator@2.0.4',
+  'https://esm.sh/qrcode-generator@2.0.4'
+]
+
+async function importFirst (urls) {
+  let lastErr
+  for (const url of urls) {
+    try {
+      return await import(url)
+    } catch (e) {
+      lastErr = e
+      console.warn('[import] 加载失败', url, e)
+    }
+  }
+  throw lastErr
+}
 
 // ===== 配置 =====
 // 公共中继是全局共享命名空间，fork 后建议改成 '<你的GitHub用户名>/传输工具'
@@ -142,7 +165,24 @@ function defaultName () {
   return base + '-' + randomStr(3, ROOM_CHARS)
 }
 
-let myName = (localStorage.getItem('ld.name') || '').trim().slice(0, 40) || defaultName()
+function readStore (k) { try { return localStorage.getItem(k) } catch { return null } }
+function writeStore (k, v) { try { localStorage.setItem(k, v) } catch { /* 隐私模式下忽略 */ } }
+
+let myName = (readStore('ld.name') || '').trim().slice(0, 40) || defaultName()
+
+// 房间号先显示出来，依赖加载失败时用户也能看到房间号
+$('#roomCode').textContent = roomCode
+
+// ===== 环境检查与加载依赖 =====
+if (!window.isSecureContext || !window.crypto?.subtle) {
+  throw new Error('当前页面不是 HTTPS 安全环境，请使用 https:// 地址打开')
+}
+if (typeof RTCPeerConnection === 'undefined') {
+  throw new Error('当前浏览器不支持 WebRTC，请换用系统浏览器、Chrome 或 Safari 打开')
+}
+setBootStep('正在加载组件…')
+const { joinRoom } = await importFirst(TRYSTERO_URLS)
+setBootStep('正在连接，其他设备进入同一房间后会显示在这里…')
 
 // ===== 加入房间 =====
 const room = joinRoom({
@@ -237,7 +277,7 @@ $('#nameInput').addEventListener('change', e => {
   const v = e.target.value.trim().slice(0, 40)
   if (!v) { e.target.value = myName; return }
   myName = v
-  localStorage.setItem('ld.name', v)
+  writeStore('ld.name', v)
   profileState.set({ name: v, device: deviceType })
   renderPeers()
 })
@@ -541,7 +581,7 @@ async function renderQr () {
   if (qrRendered) return
   qrRendered = true
   try {
-    const mod = await import('https://esm.run/qrcode-generator@2.0.4')
+    const mod = await importFirst(QR_URLS)
     const qrcode = mod.default || mod.qrcode || mod
     const qr = qrcode(0, 'M')
     qr.addData(shareUrl)
