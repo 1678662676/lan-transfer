@@ -189,7 +189,17 @@ const room = joinRoom({
   appId: APP_ID,
   password: 'ld:' + roomCode, // 用房间号加密信令，不知道房间号的人无法加入
   identity: 'none', // 每个标签页都是独立设备，刷新即新身份
-  maxReceiveBytes: MAX_FILE_BYTES + 1024 * 1024
+  maxReceiveBytes: MAX_FILE_BYTES + 1024 * 1024,
+  // 默认的 Google STUN 在国内不可达，优先使用国内可访问的 STUN 服务器
+  rtcConfig: {
+    iceServers: [
+      { urls: 'stun:stun.miwifi.com:3478' },
+      { urls: 'stun:stun.qq.com:3478' },
+      { urls: 'stun:stun.chat.bilibili.com:3478' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.l.google.com:19302' }
+    ]
+  }
 }, roomCode)
 
 const isArr = v => Array.isArray(v)
