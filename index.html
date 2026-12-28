@@ -16,11 +16,14 @@
   <div class="app">
     <header class="topbar">
       <div class="brand">传输工具</div>
-      <button id="roomBtn" class="room-chip" title="房间设置">
-        <span id="status" class="status"></span>
-        <span>房间</span>
-        <b id="roomCode">------</b>
-      </button>
+      <div class="top-actions">
+        <button id="donateBtn" class="donate-trigger" type="button" title="觉得好用可以赞赏作者">☕ 赞赏</button>
+        <button id="roomBtn" class="room-chip" title="房间设置">
+          <span id="status" class="status"></span>
+          <span>房间</span>
+          <b id="roomCode">------</b>
+        </button>
+      </div>
     </header>
 
     <!-- 在线设备条 -->
@@ -80,6 +83,21 @@
           <button id="clearClipsBtn" class="btn danger">清空文字记录</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 赞赏弹窗：与 PDF 工具保持一致 -->
+  <div class="donate-mask" id="donateMask" hidden>
+    <div class="donate-box" role="dialog" aria-modal="true" aria-labelledby="donateTitle">
+      <button class="donate-close" id="donateClose" type="button" aria-label="关闭赞赏窗口">×</button>
+      <span class="donate-mark">☕</span>
+      <h2 id="donateTitle">请作者喝杯咖啡</h2>
+      <p class="donate-sub">工具免费使用，文件点对点直传、不经过服务器。如果它节省了你的时间，可以随意赞赏。</p>
+      <div class="donate-codes">
+        <figure><img src="./assets/wechat-pay.jpg" alt="微信赞赏二维码" loading="lazy"><figcaption class="wechat">微信</figcaption></figure>
+        <figure><img src="./assets/alipay-pay.png" alt="支付宝赞赏二维码" loading="lazy"><figcaption class="alipay">支付宝</figcaption></figure>
+      </div>
+      <p class="donate-tip">金额随心，感谢支持。二维码只在你主动打开本窗口时展示。</p>
     </div>
   </div>
 

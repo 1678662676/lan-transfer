@@ -286,3 +286,49 @@ button { font: inherit; color: inherit; }
   border-radius: 8px; padding: 10px; white-space: pre-wrap; word-break: break-all;
   font-size: 13px;
 }
+
+/* ===== 赞赏入口与弹窗（样式沿用 PDF 工具，字号按本工具基准放大） ===== */
+.top-actions { display: flex; align-items: center; gap: 8px; }
+.donate-trigger {
+  padding: 4px 10px; border: 1px solid #eadcc5; border-radius: 999px;
+  background: #fffaf1; color: #8b642b; font-size: 13px; font-weight: 700;
+  cursor: pointer; transition: .16s; white-space: nowrap;
+}
+.donate-trigger:hover { border-color: #dcbf8b; background: #fff5df; color: #714b16; }
+.donate-mask {
+  position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; padding: 20px;
+  background: rgba(18, 24, 31, .68); backdrop-filter: blur(5px);
+}
+.donate-mask[hidden] { display: none; }
+.donate-box {
+  position: relative; width: min(570px, 100%); max-height: calc(100dvh - 40px); overflow: auto;
+  padding: 28px 30px 22px; border: 1px solid rgba(255, 255, 255, .5); border-radius: 18px;
+  background: #fff; box-shadow: 0 30px 80px rgba(0, 0, 0, .28); text-align: center;
+  animation: donate-in .2s ease-out;
+}
+@keyframes donate-in { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
+.donate-close {
+  position: absolute; right: 14px; top: 11px; width: 32px; height: 32px; border: 0; border-radius: 8px;
+  background: transparent; color: #9aa1aa; font-size: 23px; line-height: 1; cursor: pointer;
+}
+.donate-close:hover { background: #f2f3f5; color: #343a42; }
+.donate-close:focus:not(:focus-visible) { outline: none; }
+.donate-mark {
+  display: grid; place-items: center; width: 42px; height: 42px; margin: 0 auto 10px;
+  border-radius: 12px; background: #fff5df; font-size: 20px;
+}
+.donate-box h2 { margin: 0; font-size: 19px; }
+.donate-sub { margin: 7px auto 20px; max-width: 430px; color: var(--muted); font-size: 13px; line-height: 1.7; }
+.donate-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.donate-codes figure { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: #fafbfc; }
+.donate-codes img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: 8px; background: #fff; }
+.donate-codes figcaption { margin-top: 9px; font-size: 14px; font-weight: 800; }
+.donate-codes .wechat { color: #199b59; }
+.donate-codes .alipay { color: #1677ff; }
+.donate-tip { margin: 16px 0 0; color: #9aa1aa; font-size: 12px; line-height: 1.6; }
+@media (max-width: 640px) {
+  .donate-trigger { padding: 4px 8px; }
+  .donate-box { padding: 24px 18px 18px; }
+  .donate-codes { gap: 10px; }
+  .donate-codes figure { padding: 8px; }
+}

@@ -308,6 +308,20 @@ async function renderQr (target) {
 }
 renderQr($('#qrEmpty'))
 
+// ===== 赞赏（与 PDF 工具一致） =====
+// 放在加载 Trystero 之前，组件加载失败时赞赏弹窗也能用
+function setDonate (open) {
+  const mask = $('#donateMask')
+  mask.hidden = !open
+  document.body.style.overflow = open ? 'hidden' : ''
+  if (open) $('#donateClose').focus()
+}
+
+$('#donateBtn').addEventListener('click', () => setDonate(true))
+$('#donateClose').addEventListener('click', () => setDonate(false))
+$('#donateMask').addEventListener('click', e => { if (e.target === $('#donateMask')) setDonate(false) })
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#donateMask').hidden) setDonate(false) })
+
 // ===== 环境检查与加载依赖 =====
 if (!window.isSecureContext || !window.crypto?.subtle) {
   throw new Error('当前页面不是 HTTPS 安全环境，请使用 https:// 地址打开')
