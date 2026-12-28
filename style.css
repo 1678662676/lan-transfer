@@ -228,9 +228,13 @@ button { font: inherit; color: inherit; }
 
 /* ===== 预览器 ===== */
 .viewer {
-  position: fixed; inset: 0; z-index: 60; background: rgba(10, 10, 12, .94);
+  position: fixed; inset: 0; z-index: 60; background: #0b0b0d;
   display: flex; flex-direction: column; color: #fff;
 }
+.viewer .btn {
+  background: rgba(255, 255, 255, .15); border-color: transparent; color: #fff;
+}
+.viewer .btn:hover { background: rgba(255, 255, 255, .25); }
 .viewer-bar {
   display: flex; align-items: center; gap: 8px; padding: 10px 12px;
   padding-top: max(10px, env(safe-area-inset-top));
