@@ -1,0 +1,83 @@
+// Service Worker：只负责「边下边播」
+// 视频/音频元素请求 __stream__/<id> 时，按 Range 头向页面要对应分段，页面再通过 WebRTC 向文件所有者获取
+// 不缓存任何站点文件，避免页面更新后仍使用旧版本
+
+const STREAM_PREFIX = new URL('./__stream__/', self.registration.scope).pathname
+const MAX_RANGE = 1024 * 1024 // 单次响应最多 1 MB，播放器会继续请求后续分段
+const RANGE_TIMEOUT_MS = 30000
+const streams = new Map() // id -> { clientId, size, mime }
+
+self.addEventListener('install', () => self.skipWaiting())
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()))
+
+self.addEventListener('message', e => {
+  const d = e.data
+  if (!d || typeof d !== 'object') return
+  if (d.type === 'register' && typeof d.id === 'string' && e.source) {
+    streams.set(d.id, { clientId: e.source.id, size: d.size, mime: d.mime })
+  } else if (d.type === 'unregister') {
+    streams.delete(d.id)
+  }
+})
+
+self.addEventListener('fetch', e => {
+  const url = new URL(e.request.url)
+  if (url.origin !== self.location.origin || !url.pathname.startsWith(STREAM_PREFIX)) return
+  e.respondWith(handleStream(url.pathname.slice(STREAM_PREFIX.length), e.request))
+})
+
+function parseRange (header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header || '')
+  let start = 0
+  let end = size - 1
+  if (m) {
+    if (m[1] === '' && m[2] !== '') {
+      start = Math.max(0, size - Number(m[2])) // bytes=-N 表示最后 N 字节
+    } else {
+      start = Number(m[1] || 0)
+      if (m[2] !== '') end = Math.min(end, Number(m[2]))
+    }
+  }
+  end = Math.min(end, start + MAX_RANGE - 1)
+  return { start, end }
+}
+
+function askPage (client, msg) {
+  return new Promise((resolve, reject) => {
+    const ch = new MessageChannel()
+    const timer = setTimeout(() => reject(new Error('timeout')), RANGE_TIMEOUT_MS)
+    ch.port1.onmessage = ev => {
+      clearTimeout(timer)
+      ev.data && ev.data.ok ? resolve(ev.data.buf) : reject(new Error((ev.data && ev.data.error) || 'failed'))
+    }
+    client.postMessage(msg, [ch.port2])
+  })
+}
+
+async function handleStream (id, request) {
+  const s = streams.get(id)
+  if (!s) return new Response('stream not found', { status: 404 })
+  const client = await self.clients.get(s.clientId)
+  if (!client) return new Response('client gone', { status: 410 })
+
+  const { start, end } = parseRange(request.headers.get('Range'), s.size)
+  if (!(start >= 0 && start < s.size && end >= start)) {
+    return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${s.size}` } })
+  }
+  try {
+    const buf = await askPage(client, { type: 'range', id, start, end })
+    const last = start + buf.byteLength - 1 // 页面可能返回比请求更短的分段
+    return new Response(buf, {
+      status: 206,
+      headers: {
+        'Content-Type': s.mime,
+        'Content-Length': String(buf.byteLength),
+        'Content-Range': `bytes ${start}-${last}/${s.size}`,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store'
+      }
+    })
+  } catch (err) {
+    return new Response(String(err && err.message), { status: 504 })
+  }
+}

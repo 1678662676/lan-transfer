@@ -25,6 +25,9 @@ const THUMB_SIZE = 320 // 缩略图长边像素
 const THUMB_CONCURRENCY = 3 // 同时拉取缩略图的数量
 const CACHE_MAX_BYTES = 300 * 1024 * 1024 // 已下载文件的内存缓存上限
 const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024 // 文本预览最多读取字节数
+const CHUNK_BYTES = 1024 * 1024 // 边下边播的分段大小，需与 sw.js 的 MAX_RANGE 一致
+const CHUNK_CACHE_MAX = 200 * 1024 * 1024 // 分段缓存上限
+const PREFETCH_CHUNKS = 2 // 播放时预读后续分段数
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const ID_RE = /^[a-z0-9]{8,32}$/
 
@@ -346,6 +349,7 @@ const clipsState = room.makeState('clips', [], { maxBytes: 65536, validate: isAr
 const fileCtl = room.makeAction('file-ctl')
 const fileData = room.makeAction('file-data')
 const thumbReq = room.makeAction('thumb', { kind: 'request' })
+const rangeReq = room.makeAction('range', { kind: 'request' }) // 按分段取文件，用于边下边播
 
 let selfId = null
 const myFiles = new Map() // fileId -> { file, time, kind, w, h, dur, thumb }
@@ -561,6 +565,110 @@ thumbReq.onRequest(async data => {
   if (!e?.thumb) throw new Error('无缩略图')
   return new Uint8Array(await e.thumb.arrayBuffer())
 })
+
+// ===== 边下边播：分段拉取与缓存 =====
+const chunkCache = new Map() // 'fileId:idx' -> Uint8Array，Map 顺序即 LRU 顺序
+let chunkCacheBytes = 0
+const chunkInflight = new Map() // 'fileId:idx' -> Promise<Uint8Array>
+
+// 提供方：按请求返回文件的一个分段
+rangeReq.onRequest(async d => {
+  const e = myFiles.get(d?.fileId)
+  if (!e) throw new Error('文件已移除')
+  const idx = Number(d.idx)
+  const start = idx * CHUNK_BYTES
+  if (!Number.isInteger(idx) || idx < 0 || start >= e.file.size) throw new Error('分段越界')
+  const end = Math.min(e.file.size, start + CHUNK_BYTES)
+  return new Uint8Array(await e.file.slice(start, end).arrayBuffer())
+})
+
+function chunkPut (key, data) {
+  chunkCache.set(key, data)
+  chunkCacheBytes += data.byteLength
+  for (const [k, v] of chunkCache) {
+    if (chunkCacheBytes <= CHUNK_CACHE_MAX || k === key) break
+    chunkCache.delete(k)
+    chunkCacheBytes -= v.byteLength
+  }
+}
+
+function fetchChunk (ownerId, fileId, idx) {
+  const key = fileId + ':' + idx
+  const hit = chunkCache.get(key)
+  if (hit) {
+    chunkCache.delete(key) // 命中后移到末尾，最近使用的最后淘汰
+    chunkCache.set(key, hit)
+    return Promise.resolve(hit)
+  }
+  const running = chunkInflight.get(key)
+  if (running) return running
+  const peerId = peerOf(ownerId)
+  if (!peerId) return Promise.reject(new Error('对方已离线'))
+  const p = rangeReq.request({ fileId, idx }, { target: peerId, timeoutMs: 30000 })
+    .then(data => {
+      if (!(data instanceof Uint8Array)) throw new Error('分段数据无效')
+      chunkPut(key, data)
+      return data
+    })
+    .finally(() => chunkInflight.delete(key))
+  chunkInflight.set(key, p)
+  return p
+}
+
+// 返回 [start, end] 范围内的数据，最多到所在分段末尾
+async function readRange (item, start, end) {
+  const f = item.f
+  const idx = Math.floor(start / CHUNK_BYTES)
+  const chunk = await fetchChunk(item.ownerId, f.id, idx)
+  const offset = start - idx * CHUNK_BYTES
+  const len = Math.min(end - start + 1, chunk.byteLength - offset)
+  if (!(len > 0)) throw new Error('分段长度无效')
+  const total = Math.ceil(f.size / CHUNK_BYTES)
+  for (let i = 1; i <= PREFETCH_CHUNKS && idx + i < total; i++) {
+    fetchChunk(item.ownerId, f.id, idx + i).catch(() => {})
+  }
+  return chunk.slice(offset, offset + len).buffer // slice 复制一份，便于转移给 Service Worker
+}
+
+// Service Worker 注册与消息处理
+const streamItems = new Map() // streamId -> item
+let swReady = false
+
+if ('serviceWorker' in navigator) {
+  // 首次访问时页面要等 Service Worker 执行 clients.claim 后才受控，先挂监听再注册
+  navigator.serviceWorker.addEventListener('controllerchange', () => { swReady = !!navigator.serviceWorker.controller })
+  navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+    swReady = !!navigator.serviceWorker.controller
+  }).catch(e => console.warn('[sw] 注册失败，视频将整段下载后播放', e))
+
+  navigator.serviceWorker.addEventListener('message', async e => {
+    const d = e.data
+    const port = e.ports[0]
+    if (!port || d?.type !== 'range') return
+    const item = streamItems.get(d.id)
+    if (!item) { port.postMessage({ ok: false, error: '流已关闭' }); return }
+    try {
+      const buf = await readRange(item, Number(d.start), Number(d.end))
+      port.postMessage({ ok: true, buf }, [buf])
+    } catch (err) {
+      port.postMessage({ ok: false, error: errText(err) })
+    }
+  })
+}
+
+function openStream (item) {
+  const id = newId()
+  streamItems.set(id, item)
+  const mime = safeMime(item.f.type) || (item.f.kind === 'audio' ? 'audio/mpeg' : 'video/mp4')
+  navigator.serviceWorker.controller.postMessage({ type: 'register', id, size: item.f.size, mime })
+  return { id, url: new URL('./__stream__/' + id, location.href).href }
+}
+
+function closeStream (id) {
+  if (!id) return
+  streamItems.delete(id)
+  navigator.serviceWorker.controller?.postMessage({ type: 'unregister', id })
+}
 
 // ===== 文件拉取（下载和预览共用） =====
 function cachePut (fileId, blob) {
@@ -873,6 +981,13 @@ clipsState.onChange(() => renderFeed())
 // ===== 预览器 =====
 let viewerItem = null
 let viewerUrl = null
+let viewerStreamId = null
+
+function releaseViewerMedia () {
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null }
+  closeStream(viewerStreamId)
+  viewerStreamId = null
+}
 
 function openViewer (it) {
   const first = !viewerItem
@@ -892,7 +1007,7 @@ function closeViewer (fromPop = false) {
   viewerItem = null
   $('#viewer').classList.add('hidden')
   $('#viewerBody').replaceChildren()
-  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null }
+  releaseViewerMedia()
   if (!fromPop && history.state?.viewer) history.back()
 }
 
@@ -912,9 +1027,33 @@ function paintViewerProgress () {
   box.querySelector('.prog-text').textContent = info.text
 }
 
-async function showViewerContent (it) {
+// 远端视频/音频：通过 Service Worker 边下边播，失败时回退到整段下载
+function tryStreamMedia (it) {
   const f = it.f
-  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null }
+  if (it.mine || (f.kind !== 'video' && f.kind !== 'audio')) return false
+  if (!swReady || !navigator.serviceWorker.controller || blobCache.has(f.id)) return false
+  const { id, url } = openStream(it)
+  viewerStreamId = id
+  const media = el(f.kind, { src: url, controls: '', autoplay: '', playsinline: '', preload: 'auto' })
+  let fellBack = false
+  media.addEventListener('error', () => {
+    if (fellBack || viewerItem?.key !== it.key || viewerStreamId !== id) return
+    fellBack = true
+    console.warn('[stream] 边下边播失败，改为整段下载', media.error)
+    closeStream(id)
+    viewerStreamId = null
+    showViewerContent(it, true)
+  })
+  $('#viewerBody').replaceChildren(media)
+  media.play().catch(() => {}) // 部分浏览器 autoplay 属性不生效，点击预览本身是用户手势，可直接播放
+  return true
+}
+
+async function showViewerContent (it, noStream = false) {
+  const f = it.f
+  releaseViewerMedia()
+
+  if (!noStream && tryStreamMedia(it)) return
 
   if (!PREVIEWABLE.has(f.kind)) {
     viewerMsg(

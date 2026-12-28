@@ -235,6 +235,7 @@ button { font: inherit; color: inherit; }
   background: rgba(255, 255, 255, .15); border-color: transparent; color: #fff;
 }
 .viewer .btn:hover { background: rgba(255, 255, 255, .25); }
+.viewer .btn { display: inline-flex; align-items: center; gap: 4px; }
 .viewer-bar {
   display: flex; align-items: center; gap: 8px; padding: 10px 12px;
   padding-top: max(10px, env(safe-area-inset-top));

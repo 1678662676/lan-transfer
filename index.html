@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#ffffff">
   <title>传输工具</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icon-192.png" type="image/png" sizes="192x192">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="apple-mobile-web-app-title" content="传输工具">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -82,7 +87,10 @@
   <div id="viewer" class="viewer hidden">
     <div class="viewer-bar">
       <span id="viewerTitle" class="viewer-title"></span>
-      <button id="viewerSave" class="btn small">保存</button>
+      <button id="viewerSave" class="btn small" title="保存到本地">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        保存
+      </button>
       <button id="viewerClose" class="icon-btn light" title="关闭">✕</button>
     </div>
     <div id="viewerBody" class="viewer-body"></div>
