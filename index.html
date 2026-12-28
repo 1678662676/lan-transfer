@@ -2,88 +2,112 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#ffffff">
   <title>传输工具</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="topbar">
-    <h1>传输工具</h1>
-    <div class="room">
-      <span class="status" id="status" title="连接状态"></span>
-      <span>房间</span>
-      <strong id="roomCode">------</strong>
-      <button id="shareBtn" class="btn small">邀请</button>
-    </div>
-  </header>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">传输工具</div>
+      <button id="roomBtn" class="room-chip" title="房间设置">
+        <span id="status" class="status"></span>
+        <span>房间</span>
+        <b id="roomCode">------</b>
+      </button>
+    </header>
 
-  <!-- 邀请面板：二维码 + 链接 + 切换房间 -->
-  <section id="sharePanel" class="card hidden">
-    <div class="share-body">
-      <div id="qr" class="qr"></div>
-      <div class="share-side">
-        <p class="muted">其他设备扫码或打开链接即可进入同一房间</p>
-        <input id="shareLink" class="input" readonly>
-        <button id="copyLinkBtn" class="btn">复制链接</button>
-        <div class="join-row">
-          <input id="joinInput" class="input" placeholder="输入房间号加入" maxlength="32">
-          <button id="joinBtn" class="btn">加入</button>
-        </div>
-        <button id="newRoomBtn" class="btn ghost">新建房间</button>
+    <!-- 在线设备条 -->
+    <nav id="peerBar" class="peer-bar"></nav>
+
+    <!-- 消息流：文字和文件按时间排列 -->
+    <main id="timeline" class="timeline">
+      <div id="emptyState" class="empty">
+        <div id="qrEmpty" class="qr"></div>
+        <p class="empty-title">用其他设备扫码，进入同一房间</p>
+        <p class="muted">也可以在其他设备上打开本页，输入房间号 <b id="roomCodeEmpty"></b></p>
+        <p id="bootStep" class="muted small">正在连接…</p>
       </div>
-    </div>
-  </section>
+      <div id="feed" class="feed"></div>
+    </main>
 
-  <main class="grid">
-    <section class="card">
-      <h2>在线设备 <span id="peerCount" class="badge">0</span></h2>
-      <label class="name-row">
-        <span>我的名称</span>
-        <input id="nameInput" class="input" maxlength="40">
-      </label>
-      <ul id="peerList" class="peer-list"></ul>
-      <p id="connHint" class="muted small-text">正在连接，其他设备进入同一房间后会显示在这里…</p>
-    </section>
-
-    <section class="card">
-      <h2>文字面板</h2>
-      <textarea id="clipInput" class="input" rows="4" placeholder="输入文字，Ctrl+Enter 发送"></textarea>
-      <div class="row">
-        <button id="sendClipBtn" class="btn primary">发送</button>
-        <button id="clearClipsBtn" class="btn ghost">清空记录</button>
-      </div>
-      <ul id="clipList" class="clip-list"></ul>
-    </section>
-
-    <section class="card wide">
-      <h2>文件</h2>
-      <label id="dropZone" class="drop-zone">
+    <!-- 底部输入栏 -->
+    <footer class="composer">
+      <label class="icon-btn" title="添加文件">
         <input id="fileInput" type="file" multiple hidden>
-        <span>点击选择文件，或拖拽、粘贴到页面</span>
-        <span class="muted small-text">文件只保存在你的浏览器里，关闭页面后别人就无法下载</span>
+        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
       </label>
-      <ul id="transferList" class="transfer-list"></ul>
-      <ul id="fileList" class="file-list"></ul>
-      <p id="fileEmpty" class="muted small-text">还没有人共享文件</p>
-    </section>
-  </main>
+      <textarea id="clipInput" rows="1" placeholder="输入文字，或粘贴、拖入文件"></textarea>
+      <button id="sendBtn" class="btn primary">发送</button>
+    </footer>
+  </div>
 
+  <!-- 房间设置面板 -->
+  <div id="sheet" class="sheet hidden">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <b>房间 <span id="roomCodeSheet"></span></b>
+        <button id="sheetClose" class="icon-btn" title="关闭">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div id="qr" class="qr"></div>
+        <div class="field">
+          <span>邀请链接</span>
+          <div class="row">
+            <input id="shareLink" class="input" readonly>
+            <button id="copyLinkBtn" class="btn">复制</button>
+          </div>
+        </div>
+        <div class="field">
+          <span>我的名称</span>
+          <input id="nameInput" class="input" maxlength="40">
+        </div>
+        <div class="field">
+          <span>切换房间</span>
+          <div class="row">
+            <input id="joinInput" class="input" placeholder="输入房间号" maxlength="32" autocapitalize="characters">
+            <button id="joinBtn" class="btn">加入</button>
+          </div>
+        </div>
+        <div class="row">
+          <button id="newRoomBtn" class="btn">新建房间</button>
+          <button id="clearClipsBtn" class="btn danger">清空文字记录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 预览器 -->
+  <div id="viewer" class="viewer hidden">
+    <div class="viewer-bar">
+      <span id="viewerTitle" class="viewer-title"></span>
+      <button id="viewerSave" class="btn small">保存</button>
+      <button id="viewerClose" class="icon-btn light" title="关闭">✕</button>
+    </div>
+    <div id="viewerBody" class="viewer-body"></div>
+    <button id="viewerPrev" class="viewer-nav prev" title="上一个">‹</button>
+    <button id="viewerNext" class="viewer-nav next" title="下一个">›</button>
+  </div>
+
+  <div id="dropMask" class="drop-mask hidden"><div>松开即可共享</div></div>
   <div id="toast" class="toast hidden"></div>
   <div id="bootError" class="boot-error hidden"></div>
 
-  <!-- 普通脚本：在模块脚本失败、浏览器过旧时也能把原因显示在页面上 -->
+  <!-- 普通脚本：模块脚本失败、浏览器过旧时，把原因显示在页面上 -->
   <script>
     (function () {
       var started = false
       function show (msg) {
+        if (window.__appReady) { console.error(msg); return }
         var box = document.getElementById('bootError')
         box.textContent = '页面加载失败：' + msg + '\n浏览器：' + navigator.userAgent
         box.className = 'boot-error'
       }
       window.setBootStep = function (msg) {
         started = true
-        var hint = document.getElementById('connHint')
-        if (hint && msg) hint.textContent = msg
+        var el = document.getElementById('bootStep')
+        if (el) el.textContent = msg || ''
       }
       window.showBootError = show
       window.addEventListener('error', function (e) {

@@ -12,6 +12,22 @@ const QR_URLS = [
   'https://esm.sh/qrcode-generator@2.0.4'
 ]
 
+// ===== 配置 =====
+// 公共中继是全局共享命名空间，appId 需全局唯一
+const APP_ID = '1678662676/lan-transfer'
+const MAX_FILE_BYTES = 1024 * 1024 * 1024 // 单文件上限 1 GiB（接收端在内存中重组）
+const MAX_CLIPS = 50 // 文字记录最多保留条数
+const MAX_CLIP_CHARS = 10000 // 单条文字最大字符数
+const CLIPS_MAX_BYTES = 60000 // 共享文字记录 JSON 体积上限（库限制 64 KiB）
+const FILES_MAX_BYTES = 48000 // 本人文件清单 JSON 体积上限（每用户总计 64 KiB）
+const REQ_TIMEOUT_MS = 30000 // 下载请求无响应超时
+const THUMB_SIZE = 320 // 缩略图长边像素
+const THUMB_CONCURRENCY = 3 // 同时拉取缩略图的数量
+const CACHE_MAX_BYTES = 300 * 1024 * 1024 // 已下载文件的内存缓存上限
+const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024 // 文本预览最多读取字节数
+const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const ID_RE = /^[a-z0-9]{8,32}$/
+
 async function importFirst (urls) {
   let lastErr
   for (const url of urls) {
@@ -25,21 +41,12 @@ async function importFirst (urls) {
   throw lastErr
 }
 
-// ===== 配置 =====
-// 公共中继是全局共享命名空间，fork 后建议改成 '<你的GitHub用户名>/传输工具'
-const APP_ID = '1678662676/lan-transfer'
-const MAX_FILE_BYTES = 1024 * 1024 * 1024 // 单文件上限 1 GiB（接收端在内存中重组）
-const MAX_CLIPS = 50 // 文字面板最多保留条数
-const MAX_CLIP_CHARS = 10000 // 单条文字最大字符数
-const CLIPS_MAX_BYTES = 60000 // 共享文字记录 JSON 体积上限（库限制 64 KiB）
-const FILES_MAX_BYTES = 48000 // 本人文件清单 JSON 体积上限（每用户总计 64 KiB）
-const REQ_TIMEOUT_MS = 30000 // 下载请求无响应超时
-const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-
 // ===== 工具函数 =====
 const $ = sel => document.querySelector(sel)
 const encoder = new TextEncoder()
 const jsonBytes = v => encoder.encode(JSON.stringify(v)).length
+const isArr = v => Array.isArray(v)
+const num = v => (Number.isFinite(v) && v >= 0 ? v : 0)
 
 function randomStr (len, chars) {
   const buf = new Uint32Array(len)
@@ -52,12 +59,13 @@ function el (tag, props = {}, ...children) {
   // 统一用 textContent 写入远端数据，避免 XSS
   const node = document.createElement(tag)
   for (const [k, v] of Object.entries(props)) {
+    if (v == null) continue
     if (k === 'class') node.className = v
     else if (k === 'text') node.textContent = v
     else if (k.startsWith('on')) node.addEventListener(k.slice(2), v)
     else node.setAttribute(k, v)
   }
-  for (const c of children) if (c != null) node.append(c)
+  for (const c of children) if (c != null && c !== false) node.append(c)
   return node
 }
 
@@ -73,12 +81,27 @@ function formatTime (ts) {
   const d = new Date(ts)
   if (isNaN(d)) return ''
   const pad = x => String(x).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return d.toDateString() === new Date().toDateString() ? hm : `${d.getMonth() + 1}-${d.getDate()} ${hm}`
+}
+
+function formatDuration (s) {
+  s = Math.round(num(s))
+  const m = Math.floor(s / 60)
+  return `${m}:${String(s % 60).padStart(2, '0')}`
 }
 
 function safeFileName (name) {
   const s = String(name || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 200)
   return s || 'file'
+}
+
+function safeMime (t) {
+  return typeof t === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(t) ? t : ''
+}
+
+function withTimeout (p, ms) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('处理超时')), ms))])
 }
 
 let toastTimer = 0
@@ -109,7 +132,7 @@ async function copyText (text) {
 
 function saveBlob (blob, name) {
   const url = URL.createObjectURL(blob)
-  const a = el('a', { href: url, download: name })
+  const a = el('a', { href: url, download: safeFileName(name) })
   document.body.append(a)
   a.click()
   a.remove()
@@ -119,11 +142,99 @@ function saveBlob (blob, name) {
 function errText (e) {
   switch (e && e.kind) {
     case 'disconnected': return '对方已断开'
-    case 'rejected': return '对方拒绝接收'
+    case 'rejected': return '对方拒绝'
     case 'timeout': return '传输超时'
     case 'aborted': return '已取消'
     default: return (e && e.message) || '未知错误'
   }
+}
+
+function readStore (k) { try { return localStorage.getItem(k) } catch { return null } }
+function writeStore (k, v) { try { localStorage.setItem(k, v) } catch { /* 隐私模式下忽略 */ } }
+
+// ===== 文件类型 =====
+const KIND_ICON = { image: '🖼️', video: '🎬', audio: '🎵', pdf: '📕', text: '📄', archive: '🗜️', doc: '📘', apk: '📦', other: '📎' }
+const PREVIEWABLE = new Set(['image', 'video', 'audio', 'pdf', 'text'])
+const TEXT_EXT = /\.(txt|md|log|json|csv|tsv|xml|ya?ml|ini|conf|cfg|toml|js|mjs|ts|py|java|kt|c|cc|cpp|h|hpp|cs|go|rs|sh|bat|ps1|sql|html?|css|vue)$/i
+
+function kindOf (name, type) {
+  name = String(name || '')
+  type = String(type || '')
+  if (type.startsWith('image/') || /\.(jpe?g|png|gif|webp|bmp|svg|heic|heif|avif|ico)$/i.test(name)) return 'image'
+  if (type.startsWith('video/') || /\.(mp4|mov|webm|mkv|m4v|avi|3gp)$/i.test(name)) return 'video'
+  if (type.startsWith('audio/') || /\.(mp3|wav|m4a|aac|flac|ogg|opus|amr)$/i.test(name)) return 'audio'
+  if (type === 'application/pdf' || /\.pdf$/i.test(name)) return 'pdf'
+  if (type.startsWith('text/') || type === 'application/json' || TEXT_EXT.test(name)) return 'text'
+  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz)$/i.test(name)) return 'archive'
+  if (/\.(docx?|xlsx?|pptx?|wps|et|dps|odt|ods|odp|rtf)$/i.test(name)) return 'doc'
+  if (/\.(apk|ipa|exe|msi|dmg)$/i.test(name)) return 'apk'
+  return 'other'
+}
+
+// ===== 缩略图生成（上传方本地完成） =====
+function drawThumb (src, w, h) {
+  const s = Math.min(1, THUMB_SIZE / Math.max(w, h))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(w * s))
+  canvas.height = Math.max(1, Math.round(h * s))
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#fff' // 透明 PNG 转 JPEG 时避免黑底
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+  ctx.drawImage(src, 0, 0, canvas.width, canvas.height)
+  return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.72))
+}
+
+async function makeImageMeta (file) {
+  const url = URL.createObjectURL(file)
+  try {
+    const img = new Image()
+    img.src = url
+    await img.decode()
+    const w = img.naturalWidth
+    const h = img.naturalHeight
+    if (!w || !h) return {}
+    return { w, h, thumb: await drawThumb(img, w, h) }
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function makeVideoMeta (file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const v = document.createElement('video')
+    v.muted = true
+    v.playsInline = true
+    v.preload = 'auto'
+    const done = (res, err) => {
+      v.removeAttribute('src')
+      v.load()
+      URL.revokeObjectURL(url)
+      err ? reject(err) : resolve(res)
+    }
+    v.onerror = () => done(null, new Error('视频无法解码'))
+    v.onloadedmetadata = () => {
+      const d = Number.isFinite(v.duration) ? v.duration : 0
+      v.currentTime = d ? Math.min(1, d / 10) : 0.1
+    }
+    v.onseeked = async () => {
+      try {
+        const w = v.videoWidth
+        const h = v.videoHeight
+        const dur = Number.isFinite(v.duration) ? v.duration : 0
+        done({ w, h, dur, thumb: w && h ? await drawThumb(v, w, h) : null })
+      } catch (e) {
+        done(null, e)
+      }
+    }
+    v.src = url
+  })
+}
+
+async function makeMeta (file, kind) {
+  if (kind === 'image') return makeImageMeta(file)
+  if (kind === 'video') return makeVideoMeta(file)
+  return {}
 }
 
 // ===== 房间号 =====
@@ -135,7 +246,7 @@ function parseRoomCode () {
 let roomCode = parseRoomCode()
 if (!roomCode) {
   roomCode = randomStr(6, ROOM_CHARS)
-  history.replaceState(null, '', '#r=' + roomCode)
+  history.replaceState(history.state, '', '#r=' + roomCode)
 }
 
 function gotoRoom (code) {
@@ -165,13 +276,34 @@ function defaultName () {
   return base + '-' + randomStr(3, ROOM_CHARS)
 }
 
-function readStore (k) { try { return localStorage.getItem(k) } catch { return null } }
-function writeStore (k, v) { try { localStorage.setItem(k, v) } catch { /* 隐私模式下忽略 */ } }
-
 let myName = (readStore('ld.name') || '').trim().slice(0, 40) || defaultName()
 
 // 房间号先显示出来，依赖加载失败时用户也能看到房间号
-$('#roomCode').textContent = roomCode
+for (const id of ['#roomCode', '#roomCodeEmpty', '#roomCodeSheet']) $(id).textContent = roomCode
+const shareUrl = location.origin + location.pathname + '#r=' + roomCode
+$('#shareLink').value = shareUrl
+
+// ===== 二维码 =====
+let qrLib = null
+async function renderQr (target) {
+  if (target.dataset.done) return
+  target.dataset.done = '1'
+  try {
+    if (!qrLib) {
+      const mod = await importFirst(QR_URLS)
+      qrLib = mod.default || mod.qrcode || mod
+    }
+    const qr = qrLib(0, 'M')
+    qr.addData(shareUrl)
+    qr.make()
+    // createSvgTag 输出的是库自己生成的 SVG，内容只有本页链接
+    target.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true })
+  } catch (e) {
+    console.warn('[qr]', e)
+    target.replaceChildren(el('p', { class: 'muted small', text: '二维码加载失败，请复制链接' }))
+  }
+}
+renderQr($('#qrEmpty'))
 
 // ===== 环境检查与加载依赖 =====
 if (!window.isSecureContext || !window.crypto?.subtle) {
@@ -182,7 +314,7 @@ if (typeof RTCPeerConnection === 'undefined') {
 }
 setBootStep('正在加载组件…')
 const { joinRoom } = await importFirst(TRYSTERO_URLS)
-setBootStep('正在连接，其他设备进入同一房间后会显示在这里…')
+setBootStep('正在连接…')
 
 // ===== 加入房间 =====
 const room = joinRoom({
@@ -202,8 +334,6 @@ const room = joinRoom({
   }
 }, roomCode)
 
-const isArr = v => Array.isArray(v)
-
 // 每个用户自己的资料和文件清单，用户离开后自动清除
 const profileState = room.makeUserState('profile', { name: myName, device: deviceType }, {
   validate: v => !!v && typeof v.name === 'string' && v.name.length <= 40
@@ -212,16 +342,57 @@ const filesState = room.makeUserState('files', [], { maxBytes: 65536, validate: 
 // 整个房间共享的文字记录，后加入的人也能看到
 const clipsState = room.makeState('clips', [], { maxBytes: 65536, validate: isArr })
 
-// 文件控制消息（请求/错误）与文件数据分两个通道
+// 文件控制消息、文件数据、缩略图分三个通道
 const fileCtl = room.makeAction('file-ctl')
 const fileData = room.makeAction('file-data')
+const thumbReq = room.makeAction('thumb', { kind: 'request' })
 
 let selfId = null
-const myFiles = new Map() // fileId -> { file, time }
-const transfers = new Map() // key -> { dir, name, pct, status, msg }
-const pendingDownloads = new Map() // fileId -> { ownerId, key, timer }
+const myFiles = new Map() // fileId -> { file, time, kind, w, h, dur, thumb }
+const thumbUrls = new Map() // fileId -> 缩略图 objectURL（含自己的）
+const thumbState = new Map() // fileId -> 'queued' | 'failed'
+const thumbQueue = []
+let thumbActive = 0
+const blobCache = new Map() // fileId -> Blob，已下载的远端文件
+let blobCacheBytes = 0
+const inflight = new Map() // fileId -> { ownerId, resolve, reject, promise, timer, started }
+const downProg = new Map() // fileId -> { pct, status, msg }
+const upProg = new Map() // fileId -> Map(key -> pct)
 
-// ===== 连接状态 =====
+const peerOf = userId => room.getUsers()[userId]?.peerIds?.[0]
+const nameOf = userId => (userId === selfId ? myName : profileState.get(userId)?.name) || '未知设备'
+
+// ===== 远端数据清洗 =====
+function cleanFile (f) {
+  if (!f || typeof f.id !== 'string' || !ID_RE.test(f.id)) return null
+  const name = String(f.name || 'file').slice(0, 255)
+  const type = safeMime(f.type)
+  return {
+    id: f.id,
+    name,
+    type,
+    size: num(f.size),
+    time: num(f.time),
+    kind: kindOf(name, type),
+    w: num(f.w),
+    h: num(f.h),
+    dur: num(f.dur),
+    thumb: f.thumb === true
+  }
+}
+
+function cleanClip (c) {
+  if (!c || typeof c.text !== 'string' || typeof c.id !== 'string') return null
+  return {
+    id: c.id.slice(0, 32),
+    text: c.text.slice(0, MAX_CLIP_CHARS),
+    from: String(c.from || '').slice(0, 40),
+    uid: typeof c.uid === 'string' ? c.uid : '',
+    time: num(c.time)
+  }
+}
+
+// ===== 连接状态与设备条 =====
 function setStatus (state, title) {
   const s = $('#status')
   s.className = 'status ' + state
@@ -234,7 +405,7 @@ room.onError(err => {
     setStatus('error', '信令中继全部连接失败')
     toast('无法连接信令中继，请检查网络')
   } else if (err.code === 'peer-connect-failed') {
-    toast('与某台设备直连失败，可能被网络防火墙拦截')
+    toast('与某台设备直连失败，请确认在同一 Wi-Fi 下')
   } else if (err.code === 'decrypt-failed') {
     toast('房间密钥不匹配')
   }
@@ -246,189 +417,624 @@ room.onUserJoin(({ userId }) => {
   const name = profileState.get(userId)?.name
   if (name) toast(name + ' 加入了房间')
   renderPeers()
-  renderFiles()
+  renderFeed()
 })
 
 room.onUserLeave(({ userId }) => {
   // 对方离开后，从对方那里的下载全部失败
-  for (const [fileId, p] of pendingDownloads) {
-    if (p.ownerId === userId) failDownload(fileId, '对方已离开')
+  for (const [fileId, e] of inflight) {
+    if (e.ownerId === userId) finishFetch(fileId, new Error('对方已离开'))
   }
   if (Object.keys(room.getUsers()).length === 0) setStatus('', '等待其他设备')
   renderPeers()
-  renderFiles()
+  renderFeed()
 })
 
-// ===== 设备列表 =====
 function renderPeers () {
-  const list = $('#peerList')
-  list.replaceChildren()
-  const all = profileState.getAll()
-  const online = room.getUsers()
-  const ids = [selfId, ...Object.keys(online)].filter(Boolean)
-  for (const id of ids) {
-    const p = all[id] || (id === selfId ? { name: myName, device: deviceType } : null)
-    const icon = p?.device === 'mobile' ? '📱' : '💻'
-    list.append(el('li', {},
-      el('span', { text: icon }),
-      el('span', { text: p?.name || '连接中…' }),
-      id === selfId ? el('span', { class: 'me', text: '（我）' }) : null
-    ))
+  const bar = $('#peerBar')
+  const profiles = profileState.getAll()
+  const chips = []
+  const icon = d => (d === 'mobile' ? '📱' : '💻')
+  chips.push(el('span', { class: 'peer me', title: '点击修改名称', onclick: renameSelf },
+    icon(deviceType) + ' ' + myName + '（我）'))
+  for (const uid of Object.keys(room.getUsers())) {
+    const p = profiles[uid]
+    chips.push(el('span', { class: 'peer' }, icon(p?.device) + ' ' + (p?.name || '连接中…')))
   }
-  const others = Object.keys(online).length
-  $('#peerCount').textContent = String(ids.length)
-  $('#connHint').classList.toggle('hidden', others > 0)
+  chips.push(el('span', { class: 'peer invite', onclick: openSheet }, '＋ 邀请设备'))
+  bar.replaceChildren(...chips)
 }
 
-profileState.onChange(() => { renderPeers(); renderFiles(); renderClips() })
-
-$('#nameInput').value = myName
-$('#nameInput').addEventListener('change', e => {
-  const v = e.target.value.trim().slice(0, 40)
-  if (!v) { e.target.value = myName; return }
+function setMyName (v) {
+  v = String(v || '').trim().slice(0, 40)
+  if (!v || v === myName) return
   myName = v
   writeStore('ld.name', v)
+  $('#nameInput').value = v
   profileState.set({ name: v, device: deviceType })
   renderPeers()
-})
-
-// ===== 文字面板 =====
-function renderClips () {
-  const list = $('#clipList')
-  list.replaceChildren()
-  const clips = clipsState.get()
-  if (!isArr(clips)) return
-  for (const c of clips) {
-    if (!c || typeof c.text !== 'string') continue
-    const copyBtn = el('button', {
-      class: 'btn small primary',
-      text: '复制',
-      onclick: async () => toast(await copyText(c.text) ? '已复制' : '复制失败，请长按文字手动复制')
-    })
-    const delBtn = el('button', {
-      class: 'btn small ghost danger',
-      text: '删除',
-      onclick: () => clipsState.set(prev => (isArr(prev) ? prev : []).filter(x => x && x.id !== c.id))
-    })
-    list.append(el('li', {},
-      el('pre', { class: 'clip-text', text: c.text }),
-      el('div', { class: 'clip-meta' },
-        el('span', { text: String(c.from || '') }),
-        el('span', { text: formatTime(c.time) }),
-        el('span', { class: 'spacer' }),
-        delBtn,
-        copyBtn
-      )
-    ))
-  }
 }
 
-clipsState.onChange(renderClips)
-
-function sendClip () {
-  const input = $('#clipInput')
-  const text = input.value
-  if (!text.trim()) return
-  if (text.length > MAX_CLIP_CHARS) {
-    toast(`单条最多 ${MAX_CLIP_CHARS} 字，长文本请存成文件发送`)
-    return
-  }
-  const item = { id: newId(), text, from: myName, time: Date.now() }
-  clipsState.set(prev => {
-    const next = [item, ...(isArr(prev) ? prev : [])].slice(0, MAX_CLIPS)
-    // 超过体积上限时丢弃最旧的记录
-    while (next.length > 1 && jsonBytes(next) > CLIPS_MAX_BYTES) next.pop()
-    return next
-  })
-  input.value = ''
-  input.focus()
+function renameSelf () {
+  const v = prompt('修改我的名称', myName)
+  if (v != null) setMyName(v)
 }
 
-$('#sendClipBtn').addEventListener('click', sendClip)
-$('#clipInput').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-    e.preventDefault()
-    sendClip()
-  }
-})
-$('#clearClipsBtn').addEventListener('click', () => {
-  if (confirm('清空所有人的文字记录？')) clipsState.set([])
-})
+profileState.onChange(() => { renderPeers(); renderFeed() })
 
-// ===== 文件：共享 =====
-function publishFiles () {
-  const list = [...myFiles].map(([id, { file, time }]) => ({
-    id, name: file.name, size: file.size, type: file.type, time
+// ===== 文件清单（自己） =====
+function myFileList () {
+  return [...myFiles].map(([id, e]) => ({
+    id, name: e.file.name, size: e.file.size, type: e.file.type, time: e.time,
+    w: e.w || 0, h: e.h || 0, dur: e.dur || 0, thumb: !!e.thumb
   }))
-  return filesState.set(list)
 }
 
-function addFiles (fileList) {
-  let added = 0
-  for (const file of fileList) {
+function publishFiles () {
+  return filesState.set(myFileList()).catch(e => console.warn('[files]', e))
+}
+
+async function addFiles (fileList) {
+  const files = [...fileList]
+  if (!files.length) return
+  if (files.length > 3) toast(`正在处理 ${files.length} 个文件…`)
+  for (const file of files) {
     if (file.size > MAX_FILE_BYTES) {
       toast(`${file.name} 超过 ${formatSize(MAX_FILE_BYTES)}，已跳过`)
       continue
     }
     const id = newId()
-    myFiles.set(id, { file, time: Date.now() })
-    const preview = [...myFiles].map(([i, { file: f, time }]) => ({ id: i, name: f.name, size: f.size, type: f.type, time }))
-    if (jsonBytes(preview) > FILES_MAX_BYTES) {
+    const kind = kindOf(file.name, file.type)
+    const entry = { file, time: Date.now(), kind, w: 0, h: 0, dur: 0, thumb: null }
+    try {
+      Object.assign(entry, await withTimeout(makeMeta(file, kind), kind === 'video' ? 5000 : 10000))
+    } catch (e) {
+      console.warn('[thumb] 生成失败', file.name, e) // HEIC 等格式浏览器可能无法解码，只显示图标
+    }
+    myFiles.set(id, entry)
+    if (jsonBytes(myFileList()) > FILES_MAX_BYTES) {
       myFiles.delete(id)
-      toast('共享的文件数量已达上限')
+      toast('共享的文件数量已达上限，请先移除一些')
       break
     }
-    added++
-  }
-  if (added) {
+    if (entry.thumb) thumbUrls.set(id, URL.createObjectURL(entry.thumb))
     publishFiles()
-    renderFiles()
-    toast(`已共享 ${added} 个文件`)
+    renderFeed(true)
   }
 }
 
 function removeMyFile (id) {
+  const url = thumbUrls.get(id)
+  if (url) URL.revokeObjectURL(url)
+  thumbUrls.delete(id)
   myFiles.delete(id)
   publishFiles()
-  renderFiles()
+  renderFeed()
+  if (viewerItem?.f.id === id) closeViewer()
 }
 
-function renderFiles () {
-  const list = $('#fileList')
-  list.replaceChildren()
-  const all = filesState.getAll()
-  const profiles = profileState.getAll()
-  const online = room.getUsers()
-  let count = 0
+filesState.onChange(() => renderFeed())
 
-  // 自己的文件以本地 Map 为准，其他人的以同步状态为准
-  const mine = [...myFiles].map(([id, { file, time }]) => ({ id, name: file.name, size: file.size, time }))
-  const groups = [[selfId, mine]]
-  for (const [uid, items] of Object.entries(all)) {
-    if (uid === selfId || !online[uid] || !isArr(items)) continue
-    groups.push([uid, items])
+// ===== 缩略图拉取（下载方） =====
+function wantThumb (ownerId, fileId) {
+  if (thumbUrls.has(fileId) || thumbState.has(fileId)) return
+  thumbState.set(fileId, 'queued')
+  thumbQueue.push({ ownerId, fileId })
+  pumpThumbs()
+}
+
+function pumpThumbs () {
+  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length) {
+    const job = thumbQueue.shift()
+    thumbActive++
+    loadThumb(job).finally(() => { thumbActive--; pumpThumbs() })
+  }
+}
+
+async function loadThumb ({ ownerId, fileId }) {
+  const peerId = peerOf(ownerId)
+  if (!peerId) { thumbState.delete(fileId); return }
+  try {
+    const bytes = await thumbReq.request({ fileId }, { target: peerId, timeoutMs: 15000 })
+    if (!(bytes instanceof Uint8Array) || !bytes.byteLength) throw new Error('缩略图为空')
+    // 强制按 JPEG 解析，不使用对方声明的类型
+    thumbUrls.set(fileId, URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })))
+    thumbState.delete(fileId)
+    applyThumb(fileId)
+  } catch (e) {
+    thumbState.set(fileId, 'failed')
+    console.warn('[thumb] 拉取失败', fileId, e)
+  }
+}
+
+function applyThumb (fileId) {
+  const url = thumbUrls.get(fileId)
+  if (!url) return
+  for (const img of document.querySelectorAll(`img[data-thumb="${fileId}"]`)) {
+    img.src = url
+    img.classList.remove('hidden')
+  }
+}
+
+thumbReq.onRequest(async data => {
+  const e = myFiles.get(data?.fileId)
+  if (!e?.thumb) throw new Error('无缩略图')
+  return new Uint8Array(await e.thumb.arrayBuffer())
+})
+
+// ===== 文件拉取（下载和预览共用） =====
+function cachePut (fileId, blob) {
+  blobCache.set(fileId, blob)
+  blobCacheBytes += blob.size
+  // 超出上限时淘汰最早的缓存，至少保留当前这一个
+  for (const [k, b] of blobCache) {
+    if (blobCacheBytes <= CACHE_MAX_BYTES || k === fileId) break
+    blobCache.delete(k)
+    blobCacheBytes -= b.size
+  }
+}
+
+function getBlob (item) {
+  if (item.mine) {
+    const e = myFiles.get(item.f.id)
+    return e ? Promise.resolve(e.file) : Promise.reject(new Error('文件已移除'))
+  }
+  return fetchFile(item.ownerId, item.f)
+}
+
+function fetchFile (ownerId, f) {
+  const cached = blobCache.get(f.id)
+  if (cached) return Promise.resolve(cached)
+  const existing = inflight.get(f.id)
+  if (existing) return existing.promise
+  const peerId = peerOf(ownerId)
+  if (!peerId) return Promise.reject(new Error('对方已离线'))
+
+  let resolve, reject
+  const promise = new Promise((a, b) => { resolve = a; reject = b })
+  const entry = { ownerId, resolve, reject, promise, started: false, name: f.name, type: f.type }
+  entry.timer = setTimeout(() => {
+    if (!entry.started) finishFetch(f.id, new Error('对方无响应'))
+  }, REQ_TIMEOUT_MS)
+  inflight.set(f.id, entry)
+  setDown(f.id, { pct: 0, status: 'active' })
+
+  fileCtl.send({ op: 'req', fileId: f.id }, { target: peerId })
+    .catch(e => finishFetch(f.id, new Error(errText(e))))
+  return promise
+}
+
+function finishFetch (fileId, err, blob) {
+  const e = inflight.get(fileId)
+  if (!e) return
+  clearTimeout(e.timer)
+  inflight.delete(fileId)
+  if (err) {
+    setDown(fileId, { status: 'error', msg: err.message })
+    e.reject(err)
+  } else {
+    cachePut(fileId, blob)
+    setDown(fileId, { pct: 1, status: 'done' })
+    e.resolve(blob)
+  }
+}
+
+// onReceive 必须在 onMessage 之前注册：只接收自己请求过的文件
+fileData.onReceive(({ byteLength, metadata, userId }) => {
+  const e = inflight.get(metadata?.fileId)
+  return !!e && e.ownerId === userId && byteLength <= MAX_FILE_BYTES
+})
+
+fileData.onReceiveProgress((pct, { metadata }) => {
+  const e = inflight.get(metadata?.fileId)
+  if (!e) return
+  e.started = true
+  setDown(metadata.fileId, { pct: clampPct(pct) })
+})
+
+fileData.onMessage((bytes, { userId, metadata }) => {
+  const fileId = metadata?.fileId
+  const e = inflight.get(fileId)
+  if (!e || e.ownerId !== userId) return
+  finishFetch(fileId, null, new Blob([bytes], { type: safeMime(e.type) || 'application/octet-stream' }))
+})
+
+// 提供方：响应下载请求
+fileCtl.onMessage(async (msg, { peerId, userId }) => {
+  if (!msg || typeof msg !== 'object' || typeof msg.fileId !== 'string') return
+
+  if (msg.op === 'err') {
+    const e = inflight.get(msg.fileId)
+    if (e && e.ownerId === userId) finishFetch(msg.fileId, new Error(String(msg.msg || '对方拒绝').slice(0, 60)))
+    return
+  }
+  if (msg.op !== 'req') return
+
+  const entry = myFiles.get(msg.fileId)
+  if (!entry) {
+    fileCtl.send({ op: 'err', fileId: msg.fileId, msg: '文件已被移除' }, { target: peerId }).catch(() => {})
+    return
   }
 
-  for (const [uid, items] of groups) {
-    for (const f of items) {
-      if (!f || typeof f.id !== 'string') continue
-      count++
-      const isMine = uid === selfId
-      const owner = isMine ? '我' : (profiles[uid]?.name || '未知设备')
-      const action = isMine
-        ? el('button', { class: 'btn small ghost danger', text: '移除', onclick: () => removeMyFile(f.id) })
-        : el('button', { class: 'btn small primary', text: '下载', onclick: () => requestDownload(uid, f) })
-      list.append(el('li', {},
-        el('span', { class: 'file-name', title: String(f.name), text: String(f.name) }),
-        el('span', { class: 'file-sub', text: `${formatSize(f.size)} · ${owner}` }),
-        action
-      ))
+  const key = peerId + ':' + Date.now()
+  setUp(msg.fileId, key, 0)
+  try {
+    await fileData.send(entry.file, {
+      target: peerId,
+      metadata: { fileId: msg.fileId },
+      onProgress: p => setUp(msg.fileId, key, clampPct(p))
+    })
+  } catch (e) {
+    console.warn('[send]', errText(e))
+  } finally {
+    setUp(msg.fileId, key, null)
+  }
+})
+
+// ===== 传输进度 =====
+const clampPct = p => Math.max(0, Math.min(1, Number(p) || 0))
+
+function setDown (fileId, patch) {
+  const next = { ...(downProg.get(fileId) || {}), ...patch }
+  downProg.set(fileId, next)
+  if (next.status !== 'active') {
+    setTimeout(() => {
+      if (downProg.get(fileId)?.status !== 'active') { downProg.delete(fileId); paintProgress(fileId) }
+    }, 4000)
+  }
+  paintProgress(fileId)
+  if (viewerItem?.f.id === fileId) paintViewerProgress()
+}
+
+function setUp (fileId, key, pct) {
+  let m = upProg.get(fileId)
+  if (!m) upProg.set(fileId, (m = new Map()))
+  if (pct == null) m.delete(key)
+  else m.set(key, pct)
+  if (!m.size) upProg.delete(fileId)
+  paintProgress(fileId)
+}
+
+function progressInfo (fileId) {
+  const d = downProg.get(fileId)
+  if (d) {
+    if (d.status === 'error') return { cls: 'error', pct: 1, text: d.msg || '失败' }
+    if (d.status === 'done') return { cls: 'done', pct: 1, text: '已完成' }
+    return { cls: '', pct: d.pct || 0, text: '接收中 ' + Math.round((d.pct || 0) * 100) + '%' }
+  }
+  const u = upProg.get(fileId)
+  if (u && u.size) {
+    const avg = [...u.values()].reduce((a, b) => a + b, 0) / u.size
+    return { cls: '', pct: avg, text: `正在发送给 ${u.size} 台设备 ${Math.round(avg * 100)}%` }
+  }
+  return null
+}
+
+function paintProgress (fileId) {
+  const c = nodeCache.get('f:' + fileId)
+  if (!c) return
+  const box = c.node.querySelector('.prog')
+  if (!box) return
+  const info = progressInfo(fileId)
+  box.classList.toggle('hidden', !info)
+  if (!info) return
+  box.className = 'prog ' + info.cls
+  box.querySelector('.prog-bar > div').style.width = Math.round(info.pct * 100) + '%'
+  box.querySelector('.prog-text').textContent = info.text
+}
+
+// ===== 消息流 =====
+const nodeCache = new Map() // key -> { sig, node }
+let gallery = [] // 可左右切换的图片和视频
+let firstFeed = true
+
+function collectItems () {
+  const items = []
+  const clips = clipsState.get()
+  if (isArr(clips)) {
+    for (const raw of clips) {
+      const c = cleanClip(raw)
+      if (!c) continue
+      items.push({ key: 'c:' + c.id, type: 'clip', time: c.time, mine: !!selfId && c.uid === selfId, c })
     }
   }
-  $('#fileEmpty').classList.toggle('hidden', count > 0)
+  for (const f of myFileList()) {
+    items.push({ key: 'f:' + f.id, type: 'file', time: f.time, mine: true, ownerId: selfId, f: cleanFile(f) })
+  }
+  const online = room.getUsers()
+  for (const [uid, list] of Object.entries(filesState.getAll())) {
+    if (uid === selfId || !online[uid] || !isArr(list)) continue
+    for (const raw of list) {
+      const f = cleanFile(raw)
+      if (f) items.push({ key: 'f:' + f.id, type: 'file', time: f.time, mine: false, ownerId: uid, f })
+    }
+  }
+  items.sort((a, b) => a.time - b.time)
+  return items
 }
 
-filesState.onChange(renderFiles)
+function isNearBottom () {
+  const t = $('#timeline')
+  return t.scrollHeight - t.scrollTop - t.clientHeight < 80
+}
+
+function scrollToBottom () {
+  const t = $('#timeline')
+  requestAnimationFrame(() => { t.scrollTop = t.scrollHeight })
+}
+
+function renderFeed (forceScroll = false) {
+  const near = isNearBottom()
+  const items = collectItems()
+  const nodes = []
+  const used = new Set()
+  for (const it of items) {
+    const owner = it.mine ? '我' : (it.type === 'clip' ? it.c.from : nameOf(it.ownerId))
+    const sig = JSON.stringify([it.mine, owner, it.c || it.f])
+    let c = nodeCache.get(it.key)
+    if (!c || c.sig !== sig) {
+      c = { sig, node: it.type === 'clip' ? buildClip(it, owner) : buildFile(it, owner) }
+      nodeCache.set(it.key, c)
+    }
+    used.add(it.key)
+    nodes.push(c.node)
+  }
+  for (const k of nodeCache.keys()) if (!used.has(k)) nodeCache.delete(k)
+
+  // 回收已消失文件的缩略图
+  for (const [id, url] of thumbUrls) {
+    if (!used.has('f:' + id)) { URL.revokeObjectURL(url); thumbUrls.delete(id); thumbState.delete(id) }
+  }
+
+  $('#feed').replaceChildren(...nodes)
+  for (const it of items) if (it.type === 'file') paintProgress(it.f.id)
+  gallery = items.filter(i => i.type === 'file' && (i.f.kind === 'image' || i.f.kind === 'video'))
+  $('#emptyState').classList.toggle('hidden', items.length > 0)
+
+  if (forceScroll || firstFeed || near) scrollToBottom()
+  firstFeed = false
+}
+
+function buildClip (it, owner) {
+  const c = it.c
+  return el('div', { class: 'item' + (it.mine ? ' mine' : '') },
+    el('div', { class: 'item-meta', text: `${owner} · ${formatTime(c.time)}` }),
+    el('div', { class: 'bubble' },
+      el('pre', { class: 'clip-text', text: c.text }),
+      el('div', { class: 'bubble-actions' },
+        el('button', {
+          class: 'link-btn danger',
+          text: '删除',
+          onclick: () => clipsState.set(prev => (isArr(prev) ? prev : []).filter(x => x && x.id !== c.id))
+        }),
+        el('button', {
+          class: 'link-btn',
+          text: '复制',
+          onclick: async () => toast(await copyText(c.text) ? '已复制' : '复制失败，请长按文字手动复制')
+        })
+      )
+    )
+  )
+}
+
+function buildThumb (it) {
+  const f = it.f
+  const img = el('img', { 'data-thumb': f.id, alt: '', class: 'hidden', loading: 'lazy' })
+  const url = thumbUrls.get(f.id)
+  if (url) {
+    img.src = url
+    img.classList.remove('hidden')
+  } else if (!it.mine && f.thumb) {
+    wantThumb(it.ownerId, f.id)
+  }
+  return el('div', { class: 'thumb', onclick: () => openViewer(it) },
+    el('span', { text: KIND_ICON[f.kind] }),
+    img,
+    f.kind === 'video' ? el('span', { class: 'play', text: '▶' }) : null,
+    f.kind === 'video' && f.dur ? el('span', { class: 'badge', text: formatDuration(f.dur) }) : null
+  )
+}
+
+function buildFile (it, owner) {
+  const f = it.f
+  const sub = [formatSize(f.size)]
+  if (f.w && f.h) sub.push(`${f.w}×${f.h}`)
+  const info = el('div', { class: 'file-info' },
+    el('div', { class: 'file-name', title: f.name, text: f.name }),
+    el('div', { class: 'file-sub', text: sub.join(' · ') }),
+    el('div', { class: 'prog hidden' }, el('div', { class: 'prog-bar' }, el('div')), el('div', { class: 'prog-text' }))
+  )
+  const actions = el('div', { class: 'card-actions' },
+    it.mine
+      ? el('button', { class: 'link-btn danger', text: '移除', onclick: () => removeMyFile(f.id) })
+      : el('button', { class: 'link-btn', text: '下载', onclick: () => downloadItem(it) })
+  )
+  const isMedia = f.kind === 'image' || f.kind === 'video'
+  const card = isMedia
+    ? el('div', { class: 'bubble media-card' }, buildThumb(it), el('div', { class: 'media-foot' }, info, actions))
+    : el('div', { class: 'bubble file-card' }, buildThumb(it), info, actions)
+  return el('div', { class: 'item' + (it.mine ? ' mine' : '') },
+    el('div', { class: 'item-meta', text: `${owner} · ${formatTime(f.time)}` }),
+    card
+  )
+}
+
+async function downloadItem (it) {
+  try {
+    const blob = await getBlob(it)
+    saveBlob(blob, it.f.name)
+  } catch (e) {
+    toast('下载失败：' + errText(e))
+  }
+}
+
+clipsState.onChange(() => renderFeed())
+
+// ===== 预览器 =====
+let viewerItem = null
+let viewerUrl = null
+
+function openViewer (it) {
+  const first = !viewerItem
+  viewerItem = it
+  $('#viewer').classList.remove('hidden')
+  $('#viewerTitle').textContent = it.f.name
+  const idx = gallery.findIndex(g => g.key === it.key)
+  const nav = idx >= 0 && gallery.length > 1
+  $('#viewerPrev').classList.toggle('hidden', !nav)
+  $('#viewerNext').classList.toggle('hidden', !nav)
+  if (first) history.pushState({ viewer: 1 }, '') // 手机返回键关闭预览
+  showViewerContent(it)
+}
+
+function closeViewer (fromPop = false) {
+  if (!viewerItem) return
+  viewerItem = null
+  $('#viewer').classList.add('hidden')
+  $('#viewerBody').replaceChildren()
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null }
+  if (!fromPop && history.state?.viewer) history.back()
+}
+
+window.addEventListener('popstate', () => closeViewer(true))
+
+function viewerMsg (...children) {
+  $('#viewerBody').replaceChildren(el('div', { class: 'viewer-msg' }, ...children))
+}
+
+function paintViewerProgress () {
+  const box = $('#viewerBody .viewer-msg .prog')
+  if (!box || !viewerItem) return
+  const info = progressInfo(viewerItem.f.id)
+  if (!info) return
+  box.className = 'prog ' + info.cls
+  box.querySelector('.prog-bar > div').style.width = Math.round(info.pct * 100) + '%'
+  box.querySelector('.prog-text').textContent = info.text
+}
+
+async function showViewerContent (it) {
+  const f = it.f
+  if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null }
+
+  if (!PREVIEWABLE.has(f.kind)) {
+    viewerMsg(
+      el('div', { class: 'big', text: KIND_ICON[f.kind] }),
+      el('div', { text: '该类型无法在网页中预览' }),
+      el('div', { class: 'muted', text: formatSize(f.size) + '，点右上角「保存」下载' })
+    )
+    return
+  }
+
+  // 加载中：先显示缩略图和进度
+  const thumb = thumbUrls.get(f.id)
+  viewerMsg(
+    thumb ? el('img', { src: thumb, alt: '' }) : el('div', { class: 'big', text: KIND_ICON[f.kind] }),
+    el('div', { class: 'prog' }, el('div', { class: 'prog-bar' }, el('div')), el('div', { class: 'prog-text', text: '正在加载…' }))
+  )
+
+  let blob
+  try {
+    blob = await getBlob(it)
+  } catch (e) {
+    if (viewerItem?.key === it.key) viewerMsg(el('div', { class: 'big', text: '⚠️' }), el('div', { text: '加载失败：' + errText(e) }))
+    return
+  }
+  if (viewerItem?.key !== it.key) return // 用户已切换或关闭
+
+  const body = $('#viewerBody')
+  if (f.kind === 'text') {
+    const text = await blob.slice(0, TEXT_PREVIEW_BYTES).text()
+    const pre = el('pre', { text: text + (blob.size > TEXT_PREVIEW_BYTES ? '\n\n…… 文件过大，仅显示前 2 MB' : '') })
+    body.replaceChildren(pre)
+    return
+  }
+
+  // 按本地判断的类型重新包装 Blob：PDF 强制 application/pdf，防止伪装成 HTML 在本站执行脚本
+  const typed = f.kind === 'pdf' ? new Blob([blob], { type: 'application/pdf' }) : blob
+  viewerUrl = URL.createObjectURL(typed)
+  if (f.kind === 'image') {
+    const img = el('img', { src: viewerUrl, alt: f.name })
+    img.onerror = () => viewerMsg(
+      el('div', { class: 'big', text: '🖼️' }),
+      el('div', { text: '浏览器无法显示此图片格式（如 HEIC）' }),
+      el('div', { class: 'muted', text: '点右上角「保存」后用系统相册打开' })
+    )
+    body.replaceChildren(img)
+  } else if (f.kind === 'video') {
+    body.replaceChildren(el('video', { src: viewerUrl, controls: '', autoplay: '', playsinline: '' }))
+  } else if (f.kind === 'audio') {
+    body.replaceChildren(el('audio', { src: viewerUrl, controls: '', autoplay: '' }))
+  } else if (f.kind === 'pdf') {
+    body.replaceChildren(el('iframe', { src: viewerUrl, title: f.name }))
+  }
+}
+
+function stepViewer (delta) {
+  if (!viewerItem || gallery.length < 2) return
+  const idx = gallery.findIndex(g => g.key === viewerItem.key)
+  if (idx < 0) return
+  openViewer(gallery[(idx + delta + gallery.length) % gallery.length])
+}
+
+$('#viewerClose').addEventListener('click', () => closeViewer())
+$('#viewerPrev').addEventListener('click', () => stepViewer(-1))
+$('#viewerNext').addEventListener('click', () => stepViewer(1))
+$('#viewerSave').addEventListener('click', () => { if (viewerItem) downloadItem(viewerItem) })
+
+window.addEventListener('keydown', e => {
+  if (!viewerItem) return
+  if (e.key === 'Escape') closeViewer()
+  else if (e.key === 'ArrowLeft') stepViewer(-1)
+  else if (e.key === 'ArrowRight') stepViewer(1)
+})
+
+// 手机左右滑动切换
+let touchX = null
+$('#viewerBody').addEventListener('touchstart', e => { touchX = e.touches.length === 1 ? e.touches[0].clientX : null }, { passive: true })
+$('#viewerBody').addEventListener('touchend', e => {
+  if (touchX == null) return
+  const dx = e.changedTouches[0].clientX - touchX
+  touchX = null
+  if (Math.abs(dx) > 60 && viewerItem && viewerItem.f.kind === 'image') stepViewer(dx < 0 ? 1 : -1)
+})
+
+// ===== 输入栏 =====
+const clipInput = $('#clipInput')
+
+function autosize () {
+  clipInput.style.height = 'auto'
+  clipInput.style.height = Math.min(clipInput.scrollHeight + 2, 150) + 'px'
+}
+clipInput.addEventListener('input', autosize)
+
+function sendClip () {
+  const text = clipInput.value
+  if (!text.trim()) return
+  if (text.length > MAX_CLIP_CHARS) {
+    toast(`单条最多 ${MAX_CLIP_CHARS} 字，长文本请存成文件发送`)
+    return
+  }
+  const item = { id: newId(), text, from: myName, uid: selfId || '', time: Date.now() }
+  clipsState.set(prev => {
+    const next = [...(isArr(prev) ? prev : []), item]
+    // 超过条数或体积上限时丢弃最早的记录
+    while (next.length > MAX_CLIPS || (next.length > 1 && jsonBytes(next) > CLIPS_MAX_BYTES)) next.shift()
+    return next
+  }).catch(e => toast('发送失败：' + errText(e)))
+  clipInput.value = ''
+  autosize()
+  if (!isMobile) clipInput.focus()
+  renderFeed(true)
+}
+
+$('#sendBtn').addEventListener('click', sendClip)
+clipInput.addEventListener('keydown', e => {
+  // 电脑上 Enter 发送、Shift+Enter 换行；手机上回车只换行
+  if (e.key === 'Enter' && !e.isComposing && ((!isMobile && !e.shiftKey) || e.ctrlKey || e.metaKey)) {
+    e.preventDefault()
+    sendClip()
+  }
+})
 
 $('#fileInput').addEventListener('change', e => {
   addFiles(e.target.files)
@@ -437,18 +1043,19 @@ $('#fileInput').addEventListener('change', e => {
 
 // 拖拽到页面任意位置
 let dragDepth = 0
+const dropMask = $('#dropMask')
 window.addEventListener('dragenter', e => {
-  if (e.dataTransfer?.types?.includes('Files')) { dragDepth++; document.body.classList.add('dragging') }
+  if (e.dataTransfer?.types?.includes('Files')) { dragDepth++; dropMask.classList.remove('hidden') }
 })
 window.addEventListener('dragleave', () => {
   dragDepth = Math.max(0, dragDepth - 1)
-  if (!dragDepth) document.body.classList.remove('dragging')
+  if (!dragDepth) dropMask.classList.add('hidden')
 })
 window.addEventListener('dragover', e => e.preventDefault())
 window.addEventListener('drop', e => {
   e.preventDefault()
   dragDepth = 0
-  document.body.classList.remove('dragging')
+  dropMask.classList.add('hidden')
   if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files)
 })
 
@@ -466,151 +1073,23 @@ window.addEventListener('beforeunload', e => {
   if (myFiles.size) { e.preventDefault(); e.returnValue = '' }
 })
 
-// ===== 文件：传输进度 =====
-let transferRaf = 0
-function setTransfer (key, patch) {
-  transfers.set(key, { ...(transfers.get(key) || {}), ...patch })
-  const t = transfers.get(key)
-  if (t.status !== 'active') {
-    // 结束的任务保留 8 秒后移除
-    setTimeout(() => {
-      if (transfers.get(key)?.status !== 'active') { transfers.delete(key); scheduleTransfers() }
-    }, 8000)
-  }
-  scheduleTransfers()
+// ===== 房间设置面板 =====
+function openSheet () {
+  $('#sheet').classList.remove('hidden')
+  renderQr($('#qr'))
 }
+function closeSheet () { $('#sheet').classList.add('hidden') }
 
-function scheduleTransfers () {
-  if (transferRaf) return
-  transferRaf = requestAnimationFrame(() => { transferRaf = 0; renderTransfers() })
-}
-
-function renderTransfers () {
-  const list = $('#transferList')
-  list.replaceChildren()
-  for (const t of transfers.values()) {
-    const pct = Math.round((t.pct || 0) * 100)
-    const state = t.status === 'done' ? '完成' : t.status === 'error' ? (t.msg || '失败') : pct + '%'
-    const bar = el('div')
-    bar.style.width = (t.status === 'error' ? 100 : pct) + '%'
-    list.append(el('li', { class: t.status },
-      el('span', { class: 'file-name', text: (t.dir === 'up' ? '⬆ ' : '⬇ ') + t.name }),
-      el('span', { class: 'file-sub', text: state }),
-      el('div', { class: 'progress' }, bar)
-    ))
-  }
-}
-
-const clampPct = p => Math.max(0, Math.min(1, Number(p) || 0))
-
-// ===== 文件：下载方 =====
-function requestDownload (ownerId, item) {
-  if (pendingDownloads.has(item.id)) { toast('正在下载中'); return }
-  const peerId = room.getUsers()[ownerId]?.peerIds?.[0]
-  if (!peerId) { toast('对方已离线'); return }
-
-  const key = 'down:' + item.id
-  setTransfer(key, { dir: 'down', name: String(item.name), pct: 0, status: 'active' })
-  const timer = setTimeout(() => {
-    if ((transfers.get(key)?.pct || 0) === 0) failDownload(item.id, '对方无响应')
-  }, REQ_TIMEOUT_MS)
-  pendingDownloads.set(item.id, { ownerId, key, timer })
-
-  fileCtl.send({ op: 'req', fileId: item.id }, { target: peerId })
-    .catch(e => failDownload(item.id, errText(e)))
-}
-
-function failDownload (fileId, msg) {
-  const p = pendingDownloads.get(fileId)
-  if (!p) return
-  clearTimeout(p.timer)
-  pendingDownloads.delete(fileId)
-  setTransfer(p.key, { status: 'error', msg })
-}
-
-// onReceive 必须在 onMessage 之前注册：只接收自己请求过的文件
-fileData.onReceive(({ byteLength, metadata, userId }) => {
-  const p = pendingDownloads.get(metadata?.fileId)
-  return !!p && p.ownerId === userId && byteLength <= MAX_FILE_BYTES
-})
-
-fileData.onReceiveProgress((pct, { metadata }) => {
-  const p = pendingDownloads.get(metadata?.fileId)
-  if (p) setTransfer(p.key, { pct: clampPct(pct) })
-})
-
-fileData.onMessage((bytes, { userId, metadata }) => {
-  const fileId = metadata?.fileId
-  const p = pendingDownloads.get(fileId)
-  if (!p || p.ownerId !== userId) return
-  clearTimeout(p.timer)
-  pendingDownloads.delete(fileId)
-  const type = typeof metadata.type === 'string' ? metadata.type : ''
-  saveBlob(new Blob([bytes], { type: type || 'application/octet-stream' }), safeFileName(metadata.name))
-  setTransfer(p.key, { pct: 1, status: 'done' })
-})
-
-// ===== 文件：提供方 =====
-fileCtl.onMessage(async (msg, { peerId, userId }) => {
-  if (!msg || typeof msg !== 'object' || typeof msg.fileId !== 'string') return
-
-  if (msg.op === 'err') {
-    failDownload(msg.fileId, String(msg.msg || '对方拒绝'))
-    return
-  }
-  if (msg.op !== 'req') return
-
-  const entry = myFiles.get(msg.fileId)
-  if (!entry) {
-    fileCtl.send({ op: 'err', fileId: msg.fileId, msg: '文件已被移除' }, { target: peerId }).catch(() => {})
-    return
-  }
-
-  const who = profileState.get(userId)?.name || '对方'
-  const key = `up:${msg.fileId}:${peerId}:${Date.now()}`
-  setTransfer(key, { dir: 'up', name: `${entry.file.name} → ${who}`, pct: 0, status: 'active' })
-  try {
-    await fileData.send(entry.file, {
-      target: peerId,
-      metadata: { fileId: msg.fileId, name: entry.file.name, type: entry.file.type },
-      onProgress: p => setTransfer(key, { pct: clampPct(p) })
-    })
-    setTransfer(key, { pct: 1, status: 'done' })
-  } catch (e) {
-    setTransfer(key, { status: 'error', msg: errText(e) })
-  }
-})
-
-// ===== 邀请面板 =====
-const shareUrl = location.origin + location.pathname + '#r=' + roomCode
-$('#roomCode').textContent = roomCode
-$('#shareLink').value = shareUrl
-
-let qrRendered = false
-async function renderQr () {
-  if (qrRendered) return
-  qrRendered = true
-  try {
-    const mod = await importFirst(QR_URLS)
-    const qrcode = mod.default || mod.qrcode || mod
-    const qr = qrcode(0, 'M')
-    qr.addData(shareUrl)
-    qr.make()
-    // createSvgTag 输出的是库自己生成的 SVG，不含远端数据
-    $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true })
-  } catch (e) {
-    console.warn('[qr]', e)
-    $('#qr').replaceChildren(el('p', { class: 'muted', text: '二维码加载失败，请复制链接' }))
-  }
-}
-
-$('#shareBtn').addEventListener('click', () => {
-  const panel = $('#sharePanel')
-  panel.classList.toggle('hidden')
-  if (!panel.classList.contains('hidden')) renderQr()
-})
+$('#roomBtn').addEventListener('click', openSheet)
+$('#sheetClose').addEventListener('click', closeSheet)
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet() })
 $('#copyLinkBtn').addEventListener('click', async () => {
   toast(await copyText(shareUrl) ? '链接已复制' : '复制失败')
+})
+$('#nameInput').value = myName
+$('#nameInput').addEventListener('change', e => {
+  setMyName(e.target.value)
+  e.target.value = myName
 })
 $('#joinBtn').addEventListener('click', () => {
   const code = $('#joinInput').value.trim().toUpperCase()
@@ -619,19 +1098,26 @@ $('#joinBtn').addEventListener('click', () => {
 })
 $('#joinInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('#joinBtn').click() })
 $('#newRoomBtn').addEventListener('click', () => gotoRoom(randomStr(6, ROOM_CHARS)))
+$('#clearClipsBtn').addEventListener('click', () => {
+  if (confirm('清空房间内所有人的文字记录？')) {
+    clipsState.set([]).catch(() => {})
+    closeSheet()
+  }
+})
 
 // ===== 初始化 =====
 renderPeers()
-renderFiles()
-renderClips()
+renderFeed()
 
 room.getSelf().then(self => {
   selfId = self.userId
   profileState.set({ name: myName, device: deviceType })
   publishFiles()
   setStatus('', '已连接信令，等待其他设备')
+  setBootStep('等待其他设备加入…')
   renderPeers()
-  renderFiles()
+  renderFeed()
+  window.__appReady = true
 }).catch(e => {
   setStatus('error', '初始化失败')
   toast('初始化失败：' + (e?.message || e))
