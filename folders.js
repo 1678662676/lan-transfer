@@ -15,7 +15,52 @@ const ZIP_MAX_BYTES = 2 * 1024 * 1024 * 1024 // 打包下载上限（未使用 Z
 const ZIP_MAX_FILES = 65000
 const LOG_MAX = 30
 
-export const fsSupported = typeof window.showDirectoryPicker === 'function'
+// 微信、QQ 等应用内置浏览器会暴露 showDirectoryPicker，但调用后不弹窗、直接返回取消，按不支持处理
+const UA = navigator.userAgent
+export const inAppBrowser = /MicroMessenger|QQ\/|MQQBrowser|Weibo|DingTalk|AlipayClient|Lark|Feishu|; wv\)/i.test(UA)
+export const fsSupported = typeof window.showDirectoryPicker === 'function' && !inAppBrowser
+
+function unsupportedText () {
+  return inAppBrowser
+    ? '微信、QQ 等应用内置的浏览器不能访问本机文件夹。请点右上角「…」选择「在浏览器打开」，并使用 Chrome 或 Edge。'
+    : '当前浏览器不能访问本机文件夹，请使用电脑或安卓上的 Chrome / Edge（安卓 Chrome 需 132 及以上）。'
+}
+
+// ===== 内存目录：把选中的文件组织成只读的虚拟文件夹，接口与真实目录句柄一致 =====
+function domErr (name) {
+  const e = new Error(name)
+  e.name = name
+  return e
+}
+
+function memFile (file) {
+  return { kind: 'file', name: file.name, getFile: async () => file }
+}
+
+function memDir (name) {
+  const children = new Map()
+  return {
+    kind: 'directory',
+    name,
+    children,
+    async getDirectoryHandle (n, opts = {}) {
+      const c = children.get(n)
+      if (c?.kind === 'directory') return c
+      if (c) throw domErr('TypeMismatchError')
+      if (opts.create) { const d = memDir(n); children.set(n, d); return d }
+      throw domErr('NotFoundError')
+    },
+    async getFileHandle (n, opts = {}) {
+      const c = children.get(n)
+      if (c?.kind === 'file') return c
+      if (c) throw domErr('TypeMismatchError')
+      throw domErr(opts.create ? 'NotAllowedError' : 'NotFoundError') // 只读，不能新建
+    },
+    async * entries () { for (const kv of children) yield kv },
+    async isSameEntry (o) { return o === this },
+    async queryPermission ({ mode }) { return mode === 'read' ? 'granted' : 'denied' }
+  }
+}
 
 // ===== 名称与路径校验 =====
 // 已存在的路径段：只拒绝空、.、..、分隔符，兼容安卓上合法但 Windows 不合法的字符
@@ -44,6 +89,29 @@ function fsErr (e) {
 }
 
 const sizeOf = v => (Number.isFinite(v) && v >= 0 ? v : 0)
+
+// 选中的文件（可带 webkitRelativePath 目录结构）→ 内存目录树；全部来自同一顶层文件夹时以它为根
+function buildMemShare (files) {
+  const items = files.map(f => ({ f, rel: (f.webkitRelativePath || f.name).split('/').filter(Boolean) }))
+    .filter(x => x.rel.length && x.rel.every(segOk))
+  const tops = new Set(items.map(x => (x.rel.length > 1 ? x.rel[0] : null)))
+  const strip = tops.size === 1 && !tops.has(null) ? 1 : 0
+  const root = memDir(strip ? [...tops][0] : `选中的文件（${items.length} 个）`)
+  for (const { f, rel } of items) {
+    const parts = rel.slice(strip)
+    let d = root
+    for (const s of parts.slice(0, -1)) {
+      let c = d.children.get(s)
+      if (!c || c.kind !== 'directory') { c = memDir(s); d.children.set(s, c) }
+      d = c
+    }
+    let n = parts[parts.length - 1]
+    const dot = n.lastIndexOf('.')
+    for (let i = 1; d.children.has(n); i++) n = dot > 0 ? `${parts[parts.length - 1].slice(0, dot)} (${i})${parts[parts.length - 1].slice(dot)}` : `${parts[parts.length - 1]} (${i})`
+    d.children.set(n, { ...memFile(f), name: n })
+  }
+  return { root, count: items.length }
+}
 
 // ===== 目录句柄操作（本机与共享方共用） =====
 async function resolveDir (root, path) {
@@ -288,15 +356,42 @@ export function setupFolders (ctx) {
     renderMyShares()
   }
 
+  // 运行时兜底：部分内置浏览器调用后不弹窗、立刻返回取消，判定为不支持
+  let fsBroken = false
+  const fsOk = () => fsSupported && !fsBroken
+
+  async function pickDir (opts) {
+    const t0 = performance.now()
+    try {
+      return await window.showDirectoryPicker(opts)
+    } catch (e) {
+      if (e?.name === 'AbortError' && performance.now() - t0 < 400) {
+        fsBroken = true
+        toast(unsupportedText())
+        renderAll()
+      } else if (e?.name !== 'AbortError') {
+        toast('无法打开文件夹：' + fsErr(e))
+      }
+      return null
+    }
+  }
+
+  // 任何浏览器都可用：把选中的文件作为只读共享
+  function addFileShare (files) {
+    if (!files.length) return
+    if (shares.size >= MAX_SHARES) { toast(`最多共享 ${MAX_SHARES} 个文件夹`); return }
+    const { root, count } = buildMemShare(files)
+    if (!count) { toast('没有可共享的文件'); return }
+    const id = newId()
+    shares.set(id, { id, name: root.name, handle: root, writable: false, mem: true })
+    publishShares()
+    log(`开始共享「${root.name}」（${count} 个文件，只读）`)
+  }
+
   async function addShare (writable) {
     if (shares.size >= MAX_SHARES) { toast(`最多共享 ${MAX_SHARES} 个文件夹`); return }
-    let handle
-    try {
-      handle = await window.showDirectoryPicker({ id: 'ld-share', mode: writable ? 'readwrite' : 'read' })
-    } catch (e) {
-      if (e?.name !== 'AbortError') toast('无法共享：' + fsErr(e))
-      return
-    }
+    const handle = await pickDir({ id: 'ld-share', mode: writable ? 'readwrite' : 'read' })
+    if (!handle) return
     for (const s of shares.values()) {
       if (await s.handle.isSameEntry(handle)) { toast(`「${handle.name}」已经在共享中`); return }
     }
@@ -308,7 +403,7 @@ export function setupFolders (ctx) {
 
   async function setWritable (id, writable) {
     const s = shares.get(id)
-    if (!s) return
+    if (!s || (writable && s.mem)) return // 选中文件的共享只能只读
     if (writable && typeof s.handle.requestPermission === 'function') {
       // 升级为可读写需要浏览器再次授权
       const p = await s.handle.requestPermission({ mode: 'readwrite' }).catch(() => 'denied')
@@ -744,13 +839,8 @@ export function setupFolders (ctx) {
   }
 
   async function pickLocal () {
-    let h
-    try {
-      h = await window.showDirectoryPicker({ id: 'ld-local', mode: 'readwrite' })
-    } catch (e) {
-      if (e?.name !== 'AbortError') toast('无法打开文件夹：' + fsErr(e))
-      return
-    }
+    const h = await pickDir({ id: 'ld-local', mode: 'readwrite' })
+    if (!h) return
     panes.local.src = localSource(h)
     navigate('local', [])
   }
@@ -840,8 +930,10 @@ export function setupFolders (ctx) {
 
     if (which === 'local') {
       head.append(el('b', { text: '💻 本机文件夹' }))
-      if (!fsSupported) {
-        parts.push(el('div', { class: 'fs-empty', text: '当前浏览器不能访问本机文件夹（需要电脑或安卓上的 Chrome/Edge）。下载会走浏览器下载，多个文件会打包为 ZIP；上传请在「对方的文件夹」里选择文件。' }))
+      if (!fsOk()) {
+        parts.push(el('div', { class: 'fs-empty' },
+          el('p', { text: unsupportedText() }),
+          el('p', { text: '不影响使用：下载会走浏览器下载（多个文件打包为 ZIP），上传请在「对方的文件夹」里点「上传文件」。' })))
       } else if (!p.src) {
         parts.push(el('div', { class: 'fs-empty' },
           el('p', { text: '选择一个本机文件夹，下载的文件会直接存进去，也可以从这里选文件上传给对方。' }),
@@ -956,21 +1048,25 @@ export function setupFolders (ctx) {
     const box = $('#fsShares')
     if (!box) return
     const parts = [el('div', { class: 'fs-pane-head' }, el('b', { text: '📤 我共享的文件夹' }))]
-    if (!fsSupported) {
-      parts.push(el('div', { class: 'fs-empty', text: '当前浏览器不支持共享文件夹（需要电脑或安卓上的 Chrome/Edge）。你仍然可以访问别人共享的文件夹。' }))
-      box.replaceChildren(...parts)
-      return
+    const fileBtn = btn('＋ 共享选中的文件（只读）', () => $('#fsShareFiles').click(), { primary: !fsOk(), title: '所有浏览器可用：选中的文件会作为一个只读文件夹共享' })
+    if (fsOk()) {
+      parts.push(el('div', { class: 'fs-actions' },
+        btn('＋ 共享文件夹（只读）', () => addShare(false), { primary: true }),
+        btn('＋ 共享文件夹（可读写）', () => addShare(true)),
+        fileBtn))
+      if (!shares.size) parts.push(el('div', { class: 'fs-empty', text: '可以添加多个文件夹，每个单独设置只读或可读写。关闭或刷新页面后共享自动停止。' }))
+    } else {
+      parts.push(el('div', { class: 'fs-empty' },
+        el('p', { text: unsupportedText() }),
+        el('p', { text: '当前浏览器仍可以共享选中的文件：别人能浏览和下载，但不能上传到你这里。' })))
+      parts.push(el('div', { class: 'fs-actions' }, fileBtn))
     }
-    parts.push(el('div', { class: 'fs-actions' },
-      btn('＋ 共享文件夹（只读）', () => addShare(false), { primary: true }),
-      btn('＋ 共享文件夹（可读写）', () => addShare(true))))
-    if (!shares.size) parts.push(el('div', { class: 'fs-empty', text: '可以添加多个文件夹，每个单独设置只读或可读写。关闭或刷新页面后共享自动停止。' }))
     for (const s of shares.values()) {
       parts.push(el('div', { class: 'fs-share' },
-        el('span', { class: 'fs-ico', text: '📁' }),
+        el('span', { class: 'fs-ico', text: s.mem ? '🗂️' : '📁' }),
         el('span', { class: 'fs-name', text: s.name }),
         el('span', { class: 'fs-mode-tag' + (s.writable ? ' rw' : ''), text: s.writable ? '可读写' : '只读' }),
-        btn(s.writable ? '改为只读' : '改为可读写', () => setWritable(s.id, !s.writable)),
+        s.mem ? null : btn(s.writable ? '改为只读' : '改为可读写', () => setWritable(s.id, !s.writable)),
         btn('停止共享', () => removeShare(s.id))))
     }
     if (logs.length) {
@@ -1049,6 +1145,11 @@ export function setupFolders (ctx) {
     uploadTo({ picked, desc: top.size === 1 ? `「${[...top][0]}」` : `${picked.length} 个文件` })
   }
   $('#fsPickFiles').addEventListener('change', pickHandler)
+  $('#fsShareFiles').addEventListener('change', e => {
+    const files = [...e.target.files]
+    e.target.value = ''
+    addFileShare(files)
+  })
   $('#fsPickDir').addEventListener('change', pickHandler)
 
   // 有新的共享出现时提示；当前访问的共享消失时清空右栏
