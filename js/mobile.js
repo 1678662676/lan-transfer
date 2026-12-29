@@ -4,16 +4,56 @@ const SHARE_CACHE = 'ld-share' // 与 sw.js 一致
 const RECONNECT_HINT_MS = 20000 // 断线提示最长显示时间（无暂停任务时）
 
 // ---------- 添加到主屏幕 ----------
+const INSTALL_TAIL = '\n\n以后从桌面图标打开，会自动回到上次的房间。'
+
+// 按浏览器给出手动添加到桌面的步骤（多数手机浏览器不提供 beforeinstallprompt）
+export function installGuide (ua) {
+  const ios = /iPhone|iPad|iPod/i.test(ua)
+  if (/MicroMessenger/i.test(ua)) {
+    return `微信里不能添加到桌面：点右上角「…」→ 选「在${ios ? ' Safari ' : '浏览器'}中打开」，再在浏览器里添加。`
+  }
+  if (/\sQQ\//i.test(ua) && !/MQQBrowser/i.test(ua)) {
+    return `QQ 里不能添加到桌面：点右上角「…」→ 选「在${ios ? ' Safari ' : '浏览器'}中打开」，再在浏览器里添加。`
+  }
+  if (ios) {
+    if (/CriOS|FxiOS|EdgiOS/i.test(ua)) return '点地址栏旁的「分享」按钮 → 选「添加到主屏幕」。\n找不到这一项时，请用 Safari 打开本页再添加。'
+    return '点 Safari 底部的「分享」按钮 → 选「添加到主屏幕」。'
+  }
+  const rules = [
+    [/HuaweiBrowser|HONORBrowser/i, '华为浏览器', '点底部「≡」菜单 →「添加到」→「桌面」'],
+    [/MiuiBrowser|XiaoMi/i, '小米浏览器', '点底部「≡」菜单 →「添加到桌面」（找不到时在「工具箱」里）'],
+    [/VivoBrowser/i, 'vivo 浏览器', '点底部「≡」菜单 →「添加到桌面」'],
+    [/HeyTapBrowser|OppoBrowser/i, 'OPPO 浏览器', '点底部「≡」菜单 →「添加到桌面」'],
+    [/Quark/i, '夸克', '点底部「≡」菜单 →「添加到桌面」'],
+    [/UCBrowser/i, 'UC 浏览器', '点底部「≡」菜单 →「添加到桌面」'],
+    [/MQQBrowser/i, 'QQ 浏览器', '点底部「≡」菜单 →「添加到桌面」'],
+    [/baiduboxapp|BaiduBrowser/i, '百度', '点右上角「…」→「添加到桌面」'],
+    [/SamsungBrowser/i, '三星浏览器', '点底部「≡」菜单 →「添加到」→「主屏幕」'],
+    [/Firefox/i, 'Firefox', '点「⋮」菜单 →「安装」或「添加到主屏幕」'],
+    [/EdgA/i, 'Edge', '点底部「…」菜单 →「添加到手机」'],
+    [/Chrome/i, 'Chrome', '点右上角「⋮」菜单 →「安装应用」或「添加到主屏幕」']
+  ]
+  const hit = rules.find(([re]) => re.test(ua))
+  if (hit) return `${hit[1]}：${hit[2]}。\n如果提示需要「桌面快捷方式」权限，请到系统设置里允许。`
+  return '在浏览器菜单里找「添加到桌面」「添加到主屏幕」或「安装应用」。\n如果提示需要「桌面快捷方式」权限，请到系统设置里允许。'
+}
+
 export function setupInstall ({ $, toast }) {
   const btn = $('#installBtn')
   if (!btn) return
   const ua = navigator.userAgent
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true
-  const ios = /iPhone|iPad|iPod/i.test(ua)
+  const mobile = /Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(ua)
   let deferred = null
-  if (standalone) return // 已经是安装后的方式打开
+  if (standalone) return // 已经是从桌面图标打开
 
-  // Chrome / Edge / 安卓：浏览器提供安装提示
+  // 手机上一直显示，点了给出当前浏览器的添加步骤；电脑只在浏览器支持安装时显示
+  if (mobile) {
+    btn.textContent = '📲 添加到桌面'
+    btn.classList.remove('hidden')
+  }
+
+  // Chrome / Edge（电脑和安卓）：浏览器提供安装提示，点按钮直接弹出安装框
   window.addEventListener('beforeinstallprompt', e => {
     e.preventDefault()
     deferred = e
@@ -24,8 +64,6 @@ export function setupInstall ({ $, toast }) {
     btn.classList.add('hidden')
     toast('已添加到主屏幕，以后可以像 App 一样打开')
   })
-  // iPhone Safari 不提供安装接口，只能引导手动添加
-  if (ios && /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|MicroMessenger/i.test(ua)) btn.classList.remove('hidden')
 
   btn.addEventListener('click', async () => {
     if (deferred) {
@@ -35,8 +73,7 @@ export function setupInstall ({ $, toast }) {
       deferred = null
       return
     }
-    if (ios) alert('添加到主屏幕：点 Safari 底部的「分享」按钮 → 选「添加到主屏幕」。\n以后从桌面图标打开，会自动回到上次的房间。')
-    else toast('请在浏览器菜单中选择「安装应用」或「添加到主屏幕」')
+    alert(installGuide(ua) + INSTALL_TAIL)
   })
 }
 

@@ -48,6 +48,21 @@ try {
   await waitFor(B, 'window.__appReady===true', 30000, 'B 初始化')
   await waitFor(M, 'window.__appReady===true', 30000, 'M（手机）初始化')
 
+  // 0. 安装按钮：手机一直显示「添加到桌面」，电脑没有安装提示时隐藏；各浏览器给出对应步骤
+  R.mobileInstallBtn = await M.evalJs("(()=>{const b=document.querySelector('#installBtn');return !b.classList.contains('hidden')&&b.textContent.includes('添加到桌面')})()")
+  R.desktopInstallHidden = await B.evalJs("document.querySelector('#installBtn').classList.contains('hidden')")
+  R.installGuide = await M.evalJs(`import('./js/mobile.js').then(({installGuide:g})=>[
+    g('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36 MicroMessenger/8.0').includes('在浏览器中打开'),
+    g('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0').includes('Safari'),
+    g('Mozilla/5.0 (Linux; Android 12; HarmonyOS) AppleWebKit/537.36 Chrome/99 HuaweiBrowser/14.0 Mobile Safari/537.36').startsWith('华为浏览器'),
+    g('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/100 Mobile Safari/537.36 XiaoMi/MiuiBrowser/18.0').startsWith('小米浏览器'),
+    g('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/100 Mobile Safari/537.36 Quark/6.0').startsWith('夸克'),
+    g('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1').includes('Safari 底部'),
+    g('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/132.0 Mobile Safari/537.36').startsWith('Chrome')
+  ].every(Boolean))`)
+  await M.evalJs("document.querySelector('#installBtn').click(),1") // 弹出说明（测试中自动确认）
+  out(`手机显示添加到桌面: ${R.mobileInstallBtn}，电脑默认隐藏: ${R.desktopInstallHidden}，浏览器说明: ${R.installGuide}`)
+
   // 1. 打开不带房间号的地址（主屏幕图标），回到上次的房间
   await M.nav(BASE + '/')
   await waitFor(M, 'window.__appReady===true', 30000, 'M 打开首页')
