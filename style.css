@@ -593,3 +593,23 @@ button { font: inherit; color: inherit; }
   /* 文件夹面板中提示条放在底部操作栏上方，不挡标签页 */
   .fs-view:not(.hidden) ~ .toast { top: auto; bottom: calc(96px + env(safe-area-inset-bottom)); }
 }
+/* 「我共享的」：权限分段开关 */
+.fs-hint { font-size: 12px; color: var(--muted); }
+.fs-share { padding: 8px 4px; }
+.fs-seg { display: inline-flex; flex: none; border: 1px solid var(--line); border-radius: 8px; padding: 2px; background: var(--bg); }
+.fs-seg-btn {
+  border: 0; background: transparent; padding: 3px 12px; border-radius: 6px;
+  font-size: 13px; color: var(--muted); cursor: pointer;
+}
+.fs-seg-btn:hover:not(:disabled):not(.on) { color: var(--text); }
+.fs-seg-btn.on { background: #fff; color: var(--primary); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+.fs-seg-btn.rw.on { color: #0f7a4a; }
+.fs-seg-btn:disabled { opacity: .4; cursor: not-allowed; }
+.fs-share .btn.danger { color: var(--err); }
+.fs-share .btn.danger:hover { border-color: var(--err); }
+@keyframes fs-flash { 0%, 100% { background: transparent; } 30% { background: #fff3c4; } }
+.fs-share.flash { animation: fs-flash 1.2s ease 2; border-radius: 8px; }
+/* 文件夹面板中，电脑端提示条放在底部中间，不遮挡两栏标题和按钮 */
+@media (min-width: 761px) {
+  .fs-view:not(.hidden) ~ .toast { top: auto; bottom: 64px; }
+}

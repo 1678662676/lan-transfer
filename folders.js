@@ -407,12 +407,31 @@ export function setupFolders (ctx) {
     log(`开始共享「${root.name}」（${count} 个文件，只读）`)
   }
 
-  async function addShare (writable) {
+  // 让已存在的共享行闪烁，作为"已在共享中"的明确反馈
+  function flashShare (id) {
+    requestAnimationFrame(() => {
+      const row = document.querySelector(`#fsShares .fs-share[data-id="${id}"]`)
+      if (!row) return
+      row.classList.remove('flash')
+      void row.offsetWidth
+      row.classList.add('flash')
+      row.scrollIntoView({ block: 'nearest' })
+    })
+  }
+
+  // 新共享默认只读，可在列表中切换为可读写
+  async function addShare (writable = false) {
     if (shares.size >= MAX_SHARES) { toast(`最多共享 ${MAX_SHARES} 个文件夹`); return }
     const handle = await pickDir({ id: 'ld-share', mode: writable ? 'readwrite' : 'read' })
     if (!handle) return
     for (const s of shares.values()) {
-      if (await s.handle.isSameEntry(handle)) { toast(`「${handle.name}」已经在共享中`); return }
+      if (await s.handle.isSameEntry(handle)) {
+        toast(`「${handle.name}」已在共享中，可在下方切换权限`)
+        sharesOpen = true
+        renderAll()
+        flashShare(s.id)
+        return
+      }
     }
     const id = newId()
     shares.set(id, { id, name: handle.name, handle, writable })
@@ -1516,12 +1535,12 @@ export function setupFolders (ctx) {
     if (!box) return
     const parts = [el('div', { class: 'fs-pane-head' }, el('b', { text: '📤 我共享的文件夹' }),
       isMobile ? null : iconBtn('✕', '收起', () => { sharesOpen = false; renderAll() }))]
-    const fileBtn = btn('＋ 共享选中的文件（只读）', () => $('#fsShareFiles').click(), { primary: !fsOk(), title: '所有浏览器可用：选中的文件会作为一个只读文件夹共享' })
+    const fileBtn = btn('＋ 共享选中的文件', () => $('#fsShareFiles').click(), { primary: !fsOk(), title: '所有浏览器可用：选中的文件会作为一个只读文件夹共享' })
     if (fsOk()) {
       parts.push(el('div', { class: 'fs-actions' },
-        btn('＋ 共享文件夹（只读）', () => addShare(false), { primary: true }),
-        btn('＋ 共享文件夹（可读写）', () => addShare(true)),
+        btn('＋ 共享文件夹', () => addShare(false), { primary: true, title: '选择一个文件夹共享，默认只读' }),
         fileBtn))
+      parts.push(el('div', { class: 'fs-hint', text: '新共享默认只读；需要让对方上传时，在下方把它切换为「可读写」。' }))
       if (pendingShares.length) {
         parts.push(el('div', { class: 'fs-pending' },
           el('span', { text: `上次共享的 ${pendingShares.length} 个文件夹待恢复（浏览器要求确认授权）` }),
@@ -1540,11 +1559,19 @@ export function setupFolders (ctx) {
       parts.push(el('div', { class: 'fs-actions' }, fileBtn))
     }
     for (const s of shares.values()) {
-      parts.push(el('div', { class: 'fs-share' },
-        el('span', { class: 'fs-ico', text: s.mem ? '🗂️' : '📁' }), el('span', { class: 'fs-name', text: s.name }),
-        el('span', { class: 'fs-mode-tag' + (s.writable ? ' rw' : ''), text: s.writable ? '可读写' : '只读' }),
-        s.mem ? null : btn(s.writable ? '改为只读' : '改为可读写', () => setWritable(s.id, !s.writable)),
-        btn('停止共享', () => removeShare(s.id))))
+      // 权限分段开关：当前生效的一项高亮
+      const seg = el('div', { class: 'fs-seg', role: 'group', title: s.mem ? '选中文件的共享只能只读' : '切换对方的访问权限' })
+      for (const [w, text] of [[false, '只读'], [true, '可读写']]) {
+        const b = el('button', { class: 'fs-seg-btn' + (s.writable === w ? ' on' : '') + (w ? ' rw' : ''), text, 'aria-pressed': String(s.writable === w) })
+        b.disabled = s.mem && w
+        b.addEventListener('click', () => { if (s.writable !== w) setWritable(s.id, w) })
+        seg.append(b)
+      }
+      const stop = btn('停止共享', () => removeShare(s.id))
+      stop.classList.add('danger')
+      parts.push(el('div', { class: 'fs-share', 'data-id': s.id },
+        el('span', { class: 'fs-ico', text: s.mem ? '🗂️' : '📁' }), el('span', { class: 'fs-name', text: s.name, title: s.name }),
+        seg, stop))
     }
     if (logs.length) {
       parts.push(el('div', { class: 'fs-log-title', text: '共享日志' }))
