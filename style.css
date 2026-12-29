@@ -419,3 +419,85 @@ button { font: inherit; color: inherit; }
 .audio-devs pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; font-size: 11px; }
 /* 通话界面打开时，提示条移到顶部，避免挡住通话按钮 */
 .call-view:not(.hidden) ~ .toast { bottom: auto; top: calc(96px + env(safe-area-inset-top)); }
+
+/* ===== 文件夹互访 ===== */
+.fs-btn { position: relative; font-size: 18px; }
+.fs-btn .dot { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--err); }
+.fs-view {
+  position: fixed; inset: 0; z-index: 55; background: var(--bg);
+  display: flex; flex-direction: column;
+  padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+}
+.fs-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--card); border-bottom: 1px solid var(--line); }
+.fs-tabs { display: none; gap: 4px; padding: 6px 10px; background: var(--card); border-bottom: 1px solid var(--line); }
+.fs-tabs button { flex: 1; border: 0; background: transparent; padding: 7px 4px; border-radius: 8px; font-size: 14px; color: var(--muted); cursor: pointer; }
+.fs-tabs button.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+.fs-body {
+  flex: 1; min-height: 0; display: grid; gap: 10px; padding: 10px;
+  grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr;
+  grid-template-areas: "shares shares" "local remote";
+}
+.fs-shares { grid-area: shares; max-height: 34vh; overflow: auto; }
+#fsLocal { grid-area: local; }
+#fsRemote { grid-area: remote; }
+.fs-sec { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.fs-pane { overflow: hidden; }
+@media (max-width: 760px) {
+  .fs-tabs { display: flex; }
+  .fs-body { display: block; padding: 8px; overflow: hidden; }
+  .fs-body .fs-sec { display: none; height: 100%; max-height: none; }
+  .fs-body[data-tab="remote"] #fsRemote,
+  .fs-body[data-tab="local"] #fsLocal,
+  .fs-body[data-tab="shares"] #fsShares { display: flex; overflow: auto; }
+}
+.fs-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.fs-select { height: 36px; }
+.fs-mode { font-size: 12px; color: var(--muted); background: var(--bg); border-radius: 8px; padding: 4px 8px; }
+.fs-mode.rw { color: #0f7a4a; background: #e7f7ef; }
+.fs-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 13px; }
+.fs-crumbs .crumb { border: 0; background: transparent; color: var(--primary); padding: 2px 4px; border-radius: 6px; cursor: pointer; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-crumbs .crumb:hover { background: var(--primary-soft); }
+.fs-crumbs .sep { color: var(--muted); }
+.fs-list { flex: 1; min-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.fs-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px; font-size: 14px;
+  border-bottom: 1px solid var(--line); cursor: pointer; user-select: none;
+}
+.fs-row:last-child { border-bottom: 0; }
+.fs-row:hover { background: #f6f8fb; }
+.fs-row.sel { background: var(--primary-soft); }
+.fs-row-head { position: sticky; top: 0; z-index: 1; background: #fafbfc; color: var(--muted); font-size: 12px; cursor: default; }
+.fs-row input { flex: none; width: 16px; height: 16px; }
+.fs-ico { flex: none; width: 20px; text-align: center; }
+.fs-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-meta { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
+@media (max-width: 760px) { .fs-time { display: none; } }
+.fs-empty { padding: 18px 10px; text-align: center; color: var(--muted); font-size: 13px; }
+.fs-empty p { margin: 0 0 10px; }
+.fs-empty.err { color: var(--err); }
+.fs-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.fs-actions .btn:disabled { opacity: .45; cursor: not-allowed; }
+.fs-share { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-bottom: 1px dashed var(--line); font-size: 14px; flex-wrap: wrap; }
+.fs-mode-tag { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); }
+.fs-mode-tag.rw { background: #e7f7ef; color: #0f7a4a; }
+.fs-log-title { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.fs-log { font-size: 12px; color: var(--muted); max-height: 140px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.fs-tasks {
+  flex: none; max-height: 160px; overflow: auto; background: var(--card); border-top: 1px solid var(--line);
+  padding: 0 10px 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.fs-tasks-head {
+  position: sticky; top: 0; z-index: 1; background: var(--card);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 0 4px; font-size: 13px;
+}
+.fs-task .btn.small { height: 26px; padding: 2px 10px; font-size: 12px; }
+.fs-task-top { display: flex; align-items: center; gap: 8px; }
+.fs-task-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.fs-task-info { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.fs-task .prog-bar { margin-top: 4px; }
+.fs-task.done .prog-bar > div { background: var(--ok); }
+.fs-task.error .prog-bar > div { background: var(--err); }
+.fs-task.error .fs-task-info { color: var(--err); }
+.fs-task.cancelled { opacity: .6; }
+.fs-view:not(.hidden) ~ .toast { bottom: auto; top: calc(64px + env(safe-area-inset-top)); }

@@ -42,6 +42,7 @@
 
     <!-- 底部输入栏 -->
     <footer class="composer">
+      <button id="fsBtn" class="icon-btn fs-btn" title="文件夹互访：浏览、下载、上传对方共享的文件夹">📁<span class="dot hidden"></span></button>
       <label class="icon-btn" title="添加文件">
         <input id="fileInput" type="file" multiple hidden>
         <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -99,6 +100,27 @@
       </div>
       <p class="donate-tip">金额随心，感谢支持。二维码只在你主动打开本窗口时展示。</p>
     </div>
+  </div>
+
+  <!-- 文件夹互访：电脑左右两栏，手机用标签页切换 -->
+  <div id="fsView" class="fs-view hidden">
+    <div class="fs-head">
+      <b>📁 文件夹互访</b>
+      <button id="fsClose" class="icon-btn" title="关闭">✕</button>
+    </div>
+    <div id="fsTabs" class="fs-tabs">
+      <button data-tab="remote" class="active">对方的文件夹</button>
+      <button data-tab="local">本机文件夹</button>
+      <button data-tab="shares">我共享的</button>
+    </div>
+    <div id="fsBody" class="fs-body" data-tab="remote">
+      <section id="fsShares" class="fs-sec fs-shares"></section>
+      <section id="fsLocal" class="fs-sec fs-pane"></section>
+      <section id="fsRemote" class="fs-sec fs-pane"></section>
+    </div>
+    <div id="fsTasks" class="fs-tasks hidden"></div>
+    <input id="fsPickFiles" type="file" multiple hidden>
+    <input id="fsPickDir" type="file" webkitdirectory multiple hidden>
   </div>
 
   <!-- 通话：选择通话方式 -->

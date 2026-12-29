@@ -7,6 +7,8 @@ const TRYSTERO_URLS = [
   'https://cdn.jsdelivr.net/npm/trystero@0.27.0/+esm',
   'https://esm.sh/trystero@0.27.0'
 ]
+import { setupFolders } from './folders.js'
+
 const QR_URLS = [
   'https://esm.run/qrcode-generator@2.0.4',
   'https://esm.sh/qrcode-generator@2.0.4'
@@ -1820,6 +1822,9 @@ $('#callUnmute').addEventListener('click', () => {
 })
 // 关闭页面时通知对方挂断
 window.addEventListener('pagehide', () => { if (call) endCall(true) })
+
+// ===== 文件夹互访 =====
+setupFolders({ room, $, el, toast, formatSize, formatTime, nameOf, peerOf, newId, saveBlob, errText, isMobile })
 
 // ===== 初始化 =====
 renderPeers()
