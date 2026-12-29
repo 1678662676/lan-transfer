@@ -1,0 +1,32 @@
+# 每次推送和 PR 自动运行：语法检查 + 无头浏览器端到端测试
+# 端到端测试需要连接公共 Nostr 中继，偶尔因中继限流失败时可在 Actions 页面点「Re-run」
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 语法检查
+        run: node tests/check.mjs
+      - name: 端到端测试
+        env:
+          LD_BROWSER: /usr/bin/google-chrome
+        run: node tests/run.mjs
+      - name: 上传测试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: /tmp/ld-tests/*.png
+          if-no-files-found: ignore
