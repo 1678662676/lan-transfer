@@ -3,6 +3,7 @@
 
 import { $, encoder, jsonBytes, isArr, num, randomStr, newId, el, formatSize, formatTime, formatDuration, safeFileName, safeMime, withTimeout, toast, copyText, saveBlob, errText, readStore, writeStore, KIND_ICON, PREVIEWABLE, TEXT_EXT, kindOf, drawThumb, makeImageMeta, makeVideoMeta, makeMeta } from './js/util.js'
 import { setupCall } from './js/call.js'
+import { setupDiag } from './js/diag.js'
 import { setupFolders } from './js/folders.js'
 
 // 依赖优先使用仓库内 vendor/ 的固定版本，失败时再依次尝试多个 CDN
@@ -140,8 +141,17 @@ if (typeof RTCPeerConnection === 'undefined') {
   throw new Error('当前浏览器不支持 WebRTC，请换用系统浏览器、Chrome 或 Safari 打开')
 }
 setBootStep('正在加载组件…')
-const { joinRoom } = await importFirst(TRYSTERO_URLS)
+const { joinRoom, getRelaySockets } = await importFirst(TRYSTERO_URLS)
 setBootStep('正在连接…')
+
+// 默认的 Google STUN 在国内不可达，优先使用国内可访问的 STUN 服务器
+const ICE_SERVERS = [
+  { urls: 'stun:stun.miwifi.com:3478' },
+  { urls: 'stun:stun.qq.com:3478' },
+  { urls: 'stun:stun.chat.bilibili.com:3478' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' }
+]
 
 // ===== 加入房间 =====
 const room = joinRoom({
@@ -149,16 +159,7 @@ const room = joinRoom({
   password: 'ld:' + roomCode, // 用房间号加密信令，不知道房间号的人无法加入
   identity: 'none', // 每个标签页都是独立设备，刷新即新身份
   maxReceiveBytes: MAX_FILE_BYTES + 1024 * 1024,
-  // 默认的 Google STUN 在国内不可达，优先使用国内可访问的 STUN 服务器
-  rtcConfig: {
-    iceServers: [
-      { urls: 'stun:stun.miwifi.com:3478' },
-      { urls: 'stun:stun.qq.com:3478' },
-      { urls: 'stun:stun.chat.bilibili.com:3478' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:stun.l.google.com:19302' }
-    ]
-  }
+  rtcConfig: { iceServers: ICE_SERVERS }
 }, roomCode)
 
 // 每个用户自己的资料和文件清单，用户离开后自动清除
@@ -189,6 +190,15 @@ const upProg = new Map() // fileId -> Map(key -> pct)
 
 const peerOf = userId => room.getUsers()[userId]?.peerIds?.[0]
 const nameOf = userId => (userId === selfId ? myName : profileState.get(userId)?.name) || '未知设备'
+
+// ===== 连接诊断 =====
+// 点状态灯或房间设置里的「连接诊断」打开；设备条上显示每台设备的连接方式
+const diag = setupDiag({
+  room, $, el, toast, nameOf, getRelaySockets, iceServers: ICE_SERVERS, roomCode,
+  onLinksChange: () => renderPeers()
+})
+$('#status').addEventListener('click', e => { e.stopPropagation(); diag.open() })
+$('#diagOpenBtn').addEventListener('click', () => { $('#sheet').classList.add('hidden'); diag.open() })
 
 // ===== 远端数据清洗 =====
 function cleanFile (f) {
@@ -228,15 +238,9 @@ function setStatus (state, title) {
 }
 setStatus('', '正在连接')
 
+// 具体原因与建议由连接诊断模块给出，这里只更新状态灯
 room.onError(err => {
-  if (err.code === 'relay-failed') {
-    setStatus('error', '信令中继全部连接失败')
-    toast('无法连接信令中继，请检查网络')
-  } else if (err.code === 'peer-connect-failed') {
-    toast('与某台设备直连失败，请确认在同一 Wi-Fi 下')
-  } else if (err.code === 'decrypt-failed') {
-    toast('房间密钥不匹配')
-  }
+  if (err.code === 'relay-failed') setStatus('error', '信令中继全部连接失败，点击查看原因')
   console.warn('[room]', err)
 })
 
@@ -268,8 +272,10 @@ function renderPeers () {
   for (const uid of Object.keys(room.getUsers())) {
     const p = profiles[uid]
     // 点击其他设备可发起通话
-    chips.push(el('span', { class: 'peer callable', title: '点击发起语音或视频通话', onclick: () => callApi.openCallMenu(uid) },
+    const link = diag?.linkOf(uid)?.route
+    chips.push(el('span', { class: 'peer callable', title: '点击发起语音或视频通话' + (link ? `（${link.label}）` : ''), onclick: () => callApi.openCallMenu(uid) },
       icon(p?.device) + ' ' + (p?.name || '连接中…'),
+      link ? el('span', { class: 'link-tag ' + link.key, text: link.label }) : null,
       el('span', { class: 'call-hint', text: '📞' })))
   }
   chips.push(el('span', { class: 'peer invite', onclick: openSheet }, '＋ 邀请设备'))

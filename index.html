@@ -79,6 +79,7 @@
             <button id="joinBtn" class="btn">加入</button>
           </div>
         </div>
+        <button id="diagOpenBtn" class="btn">🩺 连接诊断</button>
         <div class="row">
           <button id="newRoomBtn" class="btn">新建房间</button>
           <button id="clearClipsBtn" class="btn danger">清空文字记录</button>
@@ -86,6 +87,23 @@
       </div>
     </div>
   </div>
+
+  <!-- 连接诊断 -->
+  <div id="diagSheet" class="sheet hidden">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <b>🩺 连接诊断</b>
+        <div class="row">
+          <button id="diagRerun" class="btn small">重新检测</button>
+          <button id="diagClose" class="icon-btn" title="关闭">✕</button>
+        </div>
+      </div>
+      <div id="diagBody" class="sheet-body diag-body"></div>
+    </div>
+  </div>
+
+  <!-- 断线提示条 -->
+  <div id="netBanner" class="net-banner hidden"></div>
 
   <!-- 赞赏弹窗：与 PDF 工具保持一致 -->
   <div class="donate-mask" id="donateMask" hidden>
