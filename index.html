@@ -132,6 +132,16 @@
       <div id="callStatus"></div>
       <button id="callUnmute" class="btn small hidden">🔈 点击开启声音</button>
     </div>
+    <!-- 声音输出选择：安卓切换扬声器/听筒，电脑切换输出设备 -->
+    <div id="audioPanel" class="audio-panel hidden">
+      <div class="audio-title">声音输出</div>
+      <div id="audioList" class="audio-list"></div>
+      <p id="audioHint" class="audio-hint"></p>
+      <details class="audio-devs">
+        <summary>检测到的设备</summary>
+        <pre id="audioDevs"></pre>
+      </details>
+    </div>
     <div id="callIncoming" class="call-bar hidden">
       <button id="rejectBtn" class="call-btn danger"><span class="ico hang">📞</span><span>拒绝</span></button>
       <button id="acceptBtn" class="call-btn accept"><span class="ico">📞</span><span>接听</span></button>
@@ -141,6 +151,7 @@
       <button id="camBtn" class="call-btn"><span class="ico">📷</span><span class="lbl">关摄像头</span></button>
       <button id="flipBtn" class="call-btn"><span class="ico">🔄</span><span class="lbl">翻转</span></button>
       <button id="screenBtn" class="call-btn"><span class="ico">🖥️</span><span class="lbl">共享屏幕</span></button>
+      <button id="audioBtn" class="call-btn"><span class="ico">🔊</span><span class="lbl">声音</span></button>
       <button id="hangupBtn" class="call-btn danger"><span class="ico hang">📞</span><span class="lbl">挂断</span></button>
     </div>
   </div>

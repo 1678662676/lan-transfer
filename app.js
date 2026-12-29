@@ -1286,9 +1286,19 @@ function stopStream (s) {
   if (s) for (const t of s.getTracks()) t.stop()
 }
 
-function getLocalMedia (video, facing = 'user') {
+async function getLocalMedia (video, facing = 'user') {
+  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+  // 和微信一致：手机视频通话默认外放。安卓 Chrome 按所选麦克风决定输出（扬声器/听筒），
+  // 用 ideal 而不是 exact，找不到扬声器时自动退回默认设备，不会导致通话失败
+  if (isMobile && video) {
+    try {
+      const sp = (await navigator.mediaDevices.enumerateDevices())
+        .find(d => d.kind === 'audioinput' && classifyRoute(d.label)?.key === 'speaker')
+      if (sp) audio.deviceId = { ideal: sp.deviceId }
+    } catch { /* 首次使用尚未授权时拿不到设备名称，按默认处理 */ }
+  }
   return navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio,
     video: video ? { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } } : false
   })
 }
@@ -1440,6 +1450,8 @@ function endCall (notify = true) {
     stopStream(s)
   }
   c.wakeLock?.release?.().catch(() => {})
+  stopBoost()
+  $('#audioPanel').classList.add('hidden')
   for (const id of ['#remoteVideo', '#remoteScreen', '#localVideo']) $(id).srcObject = null
   $('#callUnmute').classList.add('hidden')
   $('#callView').classList.add('hidden')
@@ -1511,6 +1523,7 @@ room.onPeerStream((stream, { peerId, metadata }) => {
     call.remoteStream = stream
     const v = $('#remoteVideo')
     v.srcObject = stream
+    if (boost && boost.stream !== stream) startBoost() // 远端流更换后重建外放增强
     v.play().then(() => $('#callUnmute').classList.add('hidden'))
       .catch(() => $('#callUnmute').classList.remove('hidden')) // 自动播放被拦截时让用户点一下
   }
@@ -1615,6 +1628,124 @@ function stopScreen () {
   renderCall()
 }
 
+// --- 声音输出（扬声器 / 听筒 / 耳机） ---
+// 安卓 Chrome 不支持 setSinkId，但会把扬声器、听筒、耳机列为不同的麦克风，
+// 切换麦克风时声音输出会跟着切换；电脑浏览器用 setSinkId 直接切换输出设备
+const ROUTE_RULES = [
+  { key: 'bt', name: '🎧 蓝牙耳机', re: /bluetooth|蓝牙/i },
+  { key: 'earpiece', name: '📱 听筒', re: /earpiece|听筒|handset|receiver/i },
+  { key: 'speaker', name: '🔊 扬声器（外放）', re: /speaker|扬声器|免提/i },
+  { key: 'headset', name: '🎧 有线耳机', re: /headset|wired|usb|耳机/i }
+]
+const classifyRoute = label => ROUTE_RULES.find(r => r.re.test(label || '')) || null
+let boost = null // { ctx, stream }：外放增强时远端声音改走 Web Audio
+
+function startBoost () {
+  const st = call?.remoteStream
+  if (!st?.getAudioTracks().length) { toast('还没有收到对方的声音'); return }
+  stopBoost()
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)()
+    const gain = ctx.createGain()
+    gain.gain.value = 2
+    ctx.createMediaStreamSource(st).connect(gain).connect(ctx.destination)
+    ctx.resume().catch(() => {})
+    // Chrome 要求远端流仍挂在媒体元素上才会出声，所以元素保留、只静音
+    $('#remoteVideo').muted = true
+    boost = { ctx, stream: st }
+  } catch (e) {
+    toast('外放增强不可用：' + (e?.message || e))
+  }
+}
+
+function stopBoost () {
+  if (!boost) return
+  boost.ctx.close().catch(() => {})
+  boost = null
+  $('#remoteVideo').muted = false
+}
+
+async function switchMic (deviceId) {
+  const c = call
+  if (!c?.local) return
+  const old = c.local.getAudioTracks()[0]
+  const constraints = { audio: { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }
+  let s
+  try {
+    s = await navigator.mediaDevices.getUserMedia(constraints)
+  } catch (e) {
+    // 部分手机不允许同时打开两个麦克风，先关旧的再重试
+    if (e?.name !== 'NotReadableError' || !old) { toast('切换失败：' + mediaErrText(e)); return }
+    old.stop()
+    try { s = await navigator.mediaDevices.getUserMedia(constraints) } catch (e2) { toast('切换失败：' + mediaErrText(e2)); return }
+  }
+  if (call !== c) { stopStream(s); return }
+  const t = s.getAudioTracks()[0]
+  t.enabled = c.micOn
+  if (old) {
+    if (c.state === 'active') await room.replaceTrack(old, t, { target: c.peerId }).catch(e => console.warn('[call] 换轨失败', e))
+    c.local.removeTrack(old)
+    old.stop()
+  }
+  c.local.addTrack(t)
+  toast('已切换到 ' + (classifyRoute(t.label)?.name || t.label || '新设备'))
+}
+
+async function renderAudioPanel () {
+  if (!call) return
+  const list = $('#audioList')
+  const v = $('#remoteVideo')
+  let devs = []
+  try { devs = await navigator.mediaDevices.enumerateDevices() } catch { /* 忽略 */ }
+  const curMic = call.local?.getAudioTracks()[0]?.getSettings?.().deviceId
+  const items = []
+
+  if (isMobile) {
+    const seen = new Set()
+    for (const d of devs) {
+      if (d.kind !== 'audioinput') continue
+      const r = classifyRoute(d.label)
+      if (!r || seen.has(r.key)) continue
+      seen.add(r.key)
+      items.push({ label: r.name, active: d.deviceId === curMic, run: () => switchMic(d.deviceId) })
+    }
+  } else if (typeof v.setSinkId === 'function') {
+    const cur = v.sinkId || 'default'
+    for (const d of devs) {
+      if (d.kind !== 'audiooutput') continue
+      items.push({
+        label: d.label || (d.deviceId === 'default' ? '系统默认设备' : '输出设备'),
+        active: d.deviceId === cur,
+        run: () => v.setSinkId(d.deviceId).then(() => toast('已切换输出设备')).catch(e => toast('切换失败：' + (e?.message || e)))
+      })
+    }
+  }
+  if (isMobile) {
+    items.push({ label: '📢 外放增强（音量×2）', toggle: true, active: !!boost, run: () => (boost ? stopBoost() : startBoost()) })
+  }
+
+  list.replaceChildren(...items.map(it => el('button', {
+    class: 'audio-opt' + (it.active ? ' active' : ''),
+    onclick: async () => { await it.run(); renderAudioPanel() }
+  }, el('span', { text: it.label }), el('span', { class: 'mark', text: it.toggle ? (it.active ? '已开启' : '关闭') : (it.active ? '✓ 当前' : '') }))))
+
+  const hasRoute = items.some(i => !i.toggle)
+  $('#audioHint').textContent = hasRoute
+    ? ''
+    : isMobile
+      ? '当前浏览器没有提供扬声器/听筒选项。如果声音从听筒出来，可以打开「外放增强」试试。'
+      : '当前浏览器不支持切换输出设备，请在系统声音设置中切换。'
+  $('#audioDevs').textContent = devs.filter(d => d.kind !== 'videoinput')
+    .map(d => `${d.kind === 'audioinput' ? '输入' : '输出'}：${d.label || '（未授权，无名称）'}`).join('\n') || '无'
+}
+
+function toggleAudioPanel (show) {
+  const p = $('#audioPanel')
+  const open = show ?? p.classList.contains('hidden')
+  p.classList.toggle('hidden', !open)
+  if (open) renderAudioPanel()
+}
+
 // --- 界面 ---
 function setCallBtn (sel, { show = true, off = false, ico, lbl }) {
   const b = $(sel)
@@ -1665,6 +1796,8 @@ function renderCall () {
   setCallBtn('#camBtn', { show: call.video, off: !call.camOn, lbl: call.camOn ? '关摄像头' : '开摄像头' })
   setCallBtn('#flipBtn', { show: call.video && isMobile })
   setCallBtn('#screenBtn', { show: canScreenShare && active, off: !!call.screen, lbl: call.screen ? '停止共享' : '共享屏幕' })
+  setCallBtn('#audioBtn', { show: active })
+  if (!active) $('#audioPanel').classList.add('hidden')
   setCallBtn('#hangupBtn', { lbl: active ? '挂断' : '取消' })
   renderCallStatus()
 }
@@ -1680,6 +1813,8 @@ $('#micBtn').addEventListener('click', toggleMic)
 $('#camBtn').addEventListener('click', toggleCam)
 $('#flipBtn').addEventListener('click', flipCam)
 $('#screenBtn').addEventListener('click', toggleScreen)
+$('#audioBtn').addEventListener('click', () => toggleAudioPanel())
+$('.call-stage').addEventListener('click', () => toggleAudioPanel(false)) // 点画面空白处收起声音面板
 $('#callUnmute').addEventListener('click', () => {
   $('#remoteVideo').play().then(() => $('#callUnmute').classList.add('hidden')).catch(() => {})
 })

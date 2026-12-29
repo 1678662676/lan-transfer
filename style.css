@@ -395,3 +395,27 @@ button { font: inherit; color: inherit; }
 .call-btn.danger .ico { background: var(--err); }
 .call-btn.accept .ico { background: var(--ok); }
 .call-btn .ico.hang { transform: rotate(135deg); }
+
+/* 声音输出面板 */
+.audio-panel {
+  position: absolute; left: 50%; transform: translateX(-50%); z-index: 6;
+  bottom: calc(130px + env(safe-area-inset-bottom)); width: min(340px, calc(100% - 24px));
+  background: rgba(30, 33, 38, .96); border-radius: 14px; padding: 12px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .5);
+}
+.audio-title { font-size: 13px; opacity: .7; margin: 0 4px 8px; }
+.audio-list { display: flex; flex-direction: column; gap: 4px; }
+.audio-opt {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  border: 0; border-radius: 10px; padding: 10px 12px; background: rgba(255, 255, 255, .06);
+  color: #fff; font-size: 15px; text-align: left; cursor: pointer;
+}
+.audio-opt:hover { background: rgba(255, 255, 255, .12); }
+.audio-opt.active { background: rgba(47, 107, 255, .35); }
+.audio-opt .mark { font-size: 13px; opacity: .85; white-space: nowrap; }
+.audio-hint { font-size: 12px; opacity: .7; margin: 8px 4px 0; }
+.audio-hint:empty { display: none; }
+.audio-devs { margin: 8px 4px 0; font-size: 12px; opacity: .6; }
+.audio-devs pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; font-size: 11px; }
+/* 通话界面打开时，提示条移到顶部，避免挡住通话按钮 */
+.call-view:not(.hidden) ~ .toast { bottom: auto; top: calc(96px + env(safe-area-inset-top)); }
