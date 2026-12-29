@@ -106,16 +106,19 @@
   <div id="fsView" class="fs-view hidden">
     <div class="fs-head">
       <b>📁 文件夹互访</b>
-      <button id="fsClose" class="icon-btn" title="关闭">✕</button>
+      <span class="fs-head-tip">提示：可直接拖入文件，双击预览，地址栏可粘贴路径</span>
+      <button id="fsSharesBtn" class="btn small fs-shares-btn">📤 我共享的（0）▾</button>
+      <button id="fsClose" class="icon-btn" title="关闭（Esc）">✕</button>
     </div>
     <div id="fsTabs" class="fs-tabs">
-      <button data-tab="remote" class="active">对方的文件夹</button>
-      <button data-tab="local">本机文件夹</button>
-      <button data-tab="shares">我共享的</button>
+      <button data-tab="remote" class="active">🌐 对方</button>
+      <button data-tab="local">💻 本机</button>
+      <button data-tab="shares">📤 我共享的</button>
     </div>
     <div id="fsBody" class="fs-body" data-tab="remote">
       <section id="fsShares" class="fs-sec fs-shares"></section>
       <section id="fsLocal" class="fs-sec fs-pane"></section>
+      <section id="fsMid" class="fs-mid"></section>
       <section id="fsRemote" class="fs-sec fs-pane"></section>
     </div>
     <div id="fsTasks" class="fs-tasks hidden"></div>

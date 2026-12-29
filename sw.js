@@ -55,7 +55,12 @@ function askPage (client, msg) {
 }
 
 async function handleStream (id, request) {
-  const s = streams.get(id)
+  // 页面注册流信息的消息和播放器的请求走不同队列，请求可能先到，最多等待 2 秒
+  let s = streams.get(id)
+  for (let i = 0; !s && i < 20; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+    s = streams.get(id)
+  }
   if (!s) return new Response('stream not found', { status: 404 })
   const client = await self.clients.get(s.clientId)
   if (!client) return new Response('client gone', { status: 410 })

@@ -465,6 +465,9 @@ function renderPeers () {
       el('span', { class: 'call-hint', text: '📞' })))
   }
   chips.push(el('span', { class: 'peer invite', onclick: openSheet }, '＋ 邀请设备'))
+  // 文件夹互访入口：有设备共享时显示数量
+  chips.push(el('span', { class: 'peer folders' + (fsShareCount ? ' has' : ''), title: '浏览、下载、上传对方共享的文件夹', onclick: () => $('#fsBtn').click() },
+    '📁 文件夹' + (fsShareCount ? ` ${fsShareCount}` : '')))
   bar.replaceChildren(...chips)
 }
 
@@ -634,17 +637,40 @@ function fetchChunk (ownerId, fileId, idx) {
   return p
 }
 
+// 文件夹互访文件的分段读取，与远端文件共用分段缓存
+function customChunk (item, idx) {
+  const key = item.f.id + ':' + idx
+  const hit = chunkCache.get(key)
+  if (hit) {
+    chunkCache.delete(key)
+    chunkCache.set(key, hit)
+    return Promise.resolve(hit)
+  }
+  const running = chunkInflight.get(key)
+  if (running) return running
+  const p = Promise.resolve(item.custom.readChunk(idx))
+    .then(d => {
+      if (!(d instanceof Uint8Array)) throw new Error('分段数据无效')
+      chunkPut(key, d)
+      return d
+    })
+    .finally(() => chunkInflight.delete(key))
+  chunkInflight.set(key, p)
+  return p
+}
+
 // 返回 [start, end] 范围内的数据，最多到所在分段末尾
 async function readRange (item, start, end) {
   const f = item.f
   const idx = Math.floor(start / CHUNK_BYTES)
-  const chunk = await fetchChunk(item.ownerId, f.id, idx)
+  const load = i => (item.custom ? customChunk(item, i) : fetchChunk(item.ownerId, f.id, i))
+  const chunk = await load(idx)
   const offset = start - idx * CHUNK_BYTES
   const len = Math.min(end - start + 1, chunk.byteLength - offset)
   if (!(len > 0)) throw new Error('分段长度无效')
   const total = Math.ceil(f.size / CHUNK_BYTES)
   for (let i = 1; i <= PREFETCH_CHUNKS && idx + i < total; i++) {
-    fetchChunk(item.ownerId, f.id, idx + i).catch(() => {})
+    load(idx + i).catch(() => {})
   }
   return chunk.slice(offset, offset + len).buffer // slice 复制一份，便于转移给 Service Worker
 }
@@ -702,6 +728,12 @@ function cachePut (fileId, blob) {
 }
 
 function getBlob (item) {
+  // 文件夹互访里的文件：由 folders.js 提供读取方式；本机文件不进缓存
+  if (item.custom) {
+    const cached = blobCache.get(item.f.id)
+    if (cached) return Promise.resolve(cached)
+    return item.custom.getBlob().then(b => { if (!item.custom.local) cachePut(item.f.id, b); return b })
+  }
   if (item.mine) {
     const e = myFiles.get(item.f.id)
     return e ? Promise.resolve(e.file) : Promise.reject(new Error('文件已移除'))
@@ -1049,7 +1081,7 @@ function paintViewerProgress () {
 // 远端视频/音频：通过 Service Worker 边下边播，失败时回退到整段下载
 function tryStreamMedia (it) {
   const f = it.f
-  if (it.mine || (f.kind !== 'video' && f.kind !== 'audio')) return false
+  if (it.mine || it.custom?.local || (f.kind !== 'video' && f.kind !== 'audio')) return false
   if (!swReady || !navigator.serviceWorker.controller || blobCache.has(f.id)) return false
   const { id, url } = openStream(it)
   viewerStreamId = id
@@ -1202,7 +1234,10 @@ $('#fileInput').addEventListener('change', e => {
 // 拖拽到页面任意位置
 let dragDepth = 0
 const dropMask = $('#dropMask')
+// 文件夹面板打开时，拖放与粘贴交给面板处理
+const fsOpen = () => !$('#fsView').classList.contains('hidden')
 window.addEventListener('dragenter', e => {
+  if (fsOpen()) return
   if (e.dataTransfer?.types?.includes('Files')) { dragDepth++; dropMask.classList.remove('hidden') }
 })
 window.addEventListener('dragleave', () => {
@@ -1214,13 +1249,14 @@ window.addEventListener('drop', e => {
   e.preventDefault()
   dragDepth = 0
   dropMask.classList.add('hidden')
+  if (fsOpen()) return
   if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files)
 })
 
 // 粘贴文件或截图
 window.addEventListener('paste', e => {
   const files = e.clipboardData?.files
-  if (files && files.length) {
+  if (files && files.length && !fsOpen()) {
     e.preventDefault()
     addFiles(files)
   }
@@ -1824,7 +1860,34 @@ $('#callUnmute').addEventListener('click', () => {
 window.addEventListener('pagehide', () => { if (call) endCall(true) })
 
 // ===== 文件夹互访 =====
-setupFolders({ room, $, el, toast, formatSize, formatTime, nameOf, peerOf, newId, saveBlob, errText, isMobile })
+// 文件夹里的文件没有 MIME 类型，按扩展名推断，保证播放器和预览器能正确识别
+const EXT_MIME = {
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', avi: 'video/x-msvideo', '3gp': 'video/3gpp',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif', svg: 'image/svg+xml',
+  pdf: 'application/pdf', txt: 'text/plain', md: 'text/plain', json: 'application/json', csv: 'text/csv'
+}
+const mimeOf = name => EXT_MIME[String(name).toLowerCase().split('.').pop()] || ''
+
+// 文件夹里的文件交给主预览器打开：图片/PDF/文本整段读取，视频/音频边下边播
+function openCustomPreview ({ id, name, size, getBlob, readChunk, local }) {
+  openViewer({
+    key: 'fs:' + id,
+    type: 'file',
+    mine: false,
+    ownerId: null,
+    custom: { getBlob, readChunk, local: !!local },
+    f: { id: 'fs:' + id, name: String(name), type: mimeOf(name), size: num(size), kind: kindOf(name, mimeOf(name)), w: 0, h: 0, dur: 0, thumb: false, time: 0 }
+  })
+}
+
+let fsShareCount = 0
+setupFolders({
+  room, $, el, toast, formatSize, formatTime, nameOf, peerOf, newId, saveBlob, errText, isMobile,
+  openPreview: openCustomPreview,
+  canPreview: name => PREVIEWABLE.has(kindOf(name, '')),
+  onShareCount: n => { if (n !== fsShareCount) { fsShareCount = n; renderPeers() } }
+})
 
 // ===== 初始化 =====
 renderPeers()

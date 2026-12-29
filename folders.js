@@ -10,6 +10,8 @@ const MAX_WALK = 20000 // 递归展开最多条目数
 const MAX_DEPTH = 32 // 递归最大深度
 const MAX_SHARES = 20 // 最多共享文件夹数
 const MAX_UPLOADS_PER_PEER = 4 // 每台设备同时上传数
+const FILE_CONCURRENCY = 3 // 同时传输的文件数（小文件多时提速）
+const RECENT_MAX = 8 // 记住的本机文件夹数
 const UPLOAD_IDLE_MS = 60000 // 上传无动静超时
 const ZIP_MAX_BYTES = 2 * 1024 * 1024 * 1024 // 打包下载上限（未使用 ZIP64）
 const ZIP_MAX_FILES = 65000
@@ -198,8 +200,20 @@ async function hasPerm (handle, mode) {
 }
 
 // 本机文件写入器：按位置写入，串行排队保证顺序
-async function openLocalWriter (dir, name) {
-  const finalName = await uniqueName(dir, cleanName(name))
+// 判断目录下同名条目的类型：'file' / 'dir' / null
+async function entryKind (dir, name) {
+  try {
+    await dir.getFileHandle(name)
+    return 'file'
+  } catch (e) {
+    if (e?.name === 'TypeMismatchError') return 'dir'
+    return null
+  }
+}
+
+// overwrite=true 时写入同名文件：新内容先写入临时文件，close 时才替换原文件，中止不影响原文件
+async function openLocalWriter (dir, name, overwrite = false) {
+  const finalName = overwrite ? cleanName(name) : await uniqueName(dir, cleanName(name))
   const fh = await dir.getFileHandle(finalName, { create: true })
   const w = await fh.createWritable()
   let chain = Promise.resolve()
@@ -210,7 +224,7 @@ async function openLocalWriter (dir, name) {
     // 中止后删除这个新建的文件，避免留下 0 字节的残留文件
     abort: async () => {
       await w.abort().catch(() => {})
-      await dir.removeEntry(finalName).catch(() => {})
+      if (!overwrite) await dir.removeEntry(finalName).catch(() => {}) // 覆盖模式下保留原文件
     }
   }
 }
@@ -334,7 +348,11 @@ function createZip () {
 
 // ===== 主体 =====
 export function setupFolders (ctx) {
-  const { room, $, el, toast, formatSize, formatTime, nameOf, peerOf, newId, saveBlob, errText, isMobile } = ctx
+  const { room, $, el, toast, formatSize, formatTime, nameOf, peerOf, newId, saveBlob, isMobile } = ctx
+  // openPreview：打开主程序的预览器；canPreview：按文件名判断能否预览；onShareCount：通知主界面共享数量
+  const openPreview = ctx.openPreview || (() => toast('当前版本不支持预览'))
+  const canPreview = ctx.canPreview || (() => false)
+  const onShareCount = ctx.onShareCount
   const fsReq = room.makeAction('fs', { kind: 'request' })
   const sharesState = room.makeUserState('shares', [], { maxBytes: 8192, validate: Array.isArray })
 
@@ -353,7 +371,8 @@ export function setupFolders (ctx) {
   function publishShares () {
     sharesState.set([...shares.values()].map(s => ({ id: s.id, name: s.name, writable: s.writable })))
       .catch(e => console.warn('[fs] 发布共享列表失败', e))
-    renderMyShares()
+    saveShares()
+    renderAll()
   }
 
   // 运行时兜底：部分内置浏览器调用后不弹窗、立刻返回取消，判定为不支持
@@ -437,7 +456,7 @@ export function setupFolders (ctx) {
     uploads.delete(id)
     clearTimeout(u.timer)
     // 中止写入并删除这个新建的文件，不留下写了一半或 0 字节的残留
-    u.w.abort().catch(() => {}).then(() => u.dir.removeEntry(u.name).catch(() => {}))
+    u.w.abort().catch(() => {}).then(() => { if (!u.overwrite) return u.dir.removeEntry(u.name).catch(() => {}) })
     if (reason) log(`${nameOf(u.uid)} 上传「${u.label}」中断：${reason}`)
   }
 
@@ -524,11 +543,12 @@ export function setupFolders (ctx) {
         for (const u of uploads.values()) if (u.peerId === peerId) mine++
         if (mine >= MAX_UPLOADS_PER_PEER) throw new Error('同时上传的文件过多')
         const dir = await resolveDir(s.handle, path)
-        const name = await uniqueName(dir, cleanName(data.name))
+        const overwrite = data.overwrite === true // 仅可读写共享会走到这里
+        const name = overwrite ? cleanName(data.name) : await uniqueName(dir, cleanName(data.name))
         const fh = await dir.getFileHandle(name, { create: true })
         const w = await fh.createWritable()
         const id = newId()
-        uploads.set(id, { w, dir, name, chain: Promise.resolve(), peerId, uid: userId, shareId: s.id, label: labelOf(s, path, name), written: 0 })
+        uploads.set(id, { w, dir, name, overwrite, chain: Promise.resolve(), peerId, uid: userId, shareId: s.id, label: labelOf(s, path, name), written: 0 })
         touchUpload(id)
         return { uploadId: id, name }
       }
@@ -538,8 +558,13 @@ export function setupFolders (ctx) {
         await u.w.close()
         uploads.delete(data.uploadId)
         clearTimeout(u.timer)
-        log(`${who} 上传了「${u.label}」（${formatSize(u.written)}）`, true)
+        log(`${who} ${u.overwrite ? '覆盖了' : '上传了'}「${u.label}」（${formatSize(u.written)}）`, true)
         return { ok: true }
+      }
+      case 'exists': {
+        const { s, path } = requireShare(data, false)
+        if (!segOk(data.name)) throw new Error('名称无效')
+        return { kind: await entryKind(await resolveDir(s.handle, path), data.name) }
       }
       case 'wabort': {
         const u = uploads.get(data.uploadId)
@@ -577,8 +602,9 @@ export function setupFolders (ctx) {
         })
       }),
       mkdir: async (path, name) => (await call({ op: 'mkdir', share: sid, path, name })).name,
-      openWrite: async (path, name, size) => {
-        const r = await call({ op: 'wopen', share: sid, path, name, size })
+      exists: async (path, name) => (await call({ op: 'exists', share: sid, path, name })).kind || null,
+      openWrite: async (path, name, size, { overwrite = false } = {}) => {
+        const r = await call({ op: 'wopen', share: sid, path, name, size, overwrite })
         return {
           name: r.name,
           writeChunk: (pos, data) => call(frame({ op: 'wchunk', uploadId: r.uploadId, pos }, data), 60000),
@@ -592,7 +618,8 @@ export function setupFolders (ctx) {
   function localSource (handle) {
     return {
       kind: 'local',
-      key: 'local',
+      key: 'local:' + handle.name,
+      handle,
       title: '本机 / ' + handle.name,
       rootName: handle.name,
       writable: true,
@@ -607,7 +634,9 @@ export function setupFolders (ctx) {
         await (await resolveDir(handle, path)).getDirectoryHandle(n, { create: true })
         return n
       },
-      openWrite: async (path, name) => openLocalWriter(await resolveDir(handle, path), name)
+      exists: async (path, name) => entryKind(await resolveDir(handle, path), name),
+      getFile: async path => (await resolveFile(handle, path)).getFile(),
+      openWrite: async (path, name, size, { overwrite = false } = {}) => openLocalWriter(await resolveDir(handle, path), name, overwrite)
     }
   }
 
@@ -725,9 +754,53 @@ export function setupFolders (ctx) {
     saveBlob(zip.finish(), task.zipName + '.zip')
   }
 
+
+  // 重名处理：同一任务内的询问串行进行；勾选"全部按此处理"后不再询问
+  function resolveConflict (task, name, kind) {
+    const run = async () => {
+      if (task.policy) return task.policy
+      const r = await askConflict(name, kind, task)
+      if (r.all) task.policy = r.action
+      return r.action
+    }
+    const p = (task.lock || Promise.resolve()).then(run)
+    task.lock = p.catch(() => {})
+    return p
+  }
+
+  async function copyOne (task, p, parent) {
+    if (task.cancelled) throw cancelError()
+    const name = cleanName(p.rel[p.rel.length - 1])
+    let overwrite = false
+    const kind = await task.dst.exists(parent, name).catch(() => null)
+    if (kind) {
+      const act = await resolveConflict(task, name, kind)
+      if (act === 'skip') {
+        task.skipped++
+        task.total -= p.size
+        paintTask(task)
+        return
+      }
+      overwrite = act === 'overwrite' && kind === 'file' // 与同名文件夹冲突时只能改名
+    }
+    const reader = await openReader(task, p)
+    const writer = await task.dst.openWrite(parent, name, p.size, { overwrite })
+    try {
+      await pipe(reader, p.size, writer, task)
+      await writer.close()
+    } catch (e) {
+      await writer.abort()
+      throw e
+    }
+    if (overwrite) task.overwritten++
+    task.doneFiles++
+    paintTask(task)
+  }
+
   async function runTask (task) {
     task.status = 'active'
     task.msg = '正在统计文件…'
+    task.startedAt = Date.now()
     paintTask(task)
     const plan = await buildPlan(task)
     const files = plan.filter(p => p.kind === 'file')
@@ -737,33 +810,39 @@ export function setupFolders (ctx) {
     paintTask(task)
     if (task.dst === 'browser') return runToBrowser(task, plan, files)
 
-    const dst = task.dst
+    // 第一步：按顺序建好所有目录（目录名可能被清洗，记录映射）
     const keyOf = rel => rel.join('\u0000')
-    const map = new Map([['', task.dstPath]]) // 源相对路径 -> 目标实际路径（目录名可能被清洗）
+    const map = new Map([['', task.dstPath]])
+    const parentOf = rel => map.get(keyOf(rel.slice(0, -1))) ?? task.dstPath
     for (const p of plan) {
       if (task.cancelled) throw cancelError()
-      const parent = map.get(keyOf(p.rel.slice(0, -1))) ?? task.dstPath
-      const name = p.rel[p.rel.length - 1]
-      if (p.kind === 'dir') {
-        map.set(keyOf(p.rel), [...parent, await dst.mkdir(parent, name)])
-        continue
-      }
-      const reader = await openReader(task, p)
-      const writer = await dst.openWrite(parent, name, p.size)
-      try {
-        await pipe(reader, p.size, writer, task)
-        await writer.close()
-      } catch (e) {
-        await writer.abort()
-        throw e
-      }
-      task.doneFiles++
-      paintTask(task)
+      if (p.kind !== 'dir') continue
+      const parent = parentOf(p.rel)
+      map.set(keyOf(p.rel), [...parent, await task.dst.mkdir(parent, p.rel[p.rel.length - 1])])
     }
+    // 第二步：最多 FILE_CONCURRENCY 个文件同时传输
+    const queue = files.slice()
+    let failed = null
+    const worker = async () => {
+      while (queue.length && !failed) {
+        const p = queue.shift()
+        try {
+          await copyOne(task, p, parentOf(p.rel))
+        } catch (e) {
+          failed = failed || e
+          task.cancelled = task.cancelled || e?.name === 'AbortError'
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(FILE_CONCURRENCY, queue.length) }, worker))
+    if (failed) throw failed
   }
 
   function enqueue (spec) {
-    const task = { id: newId(), done: 0, total: 0, files: 0, doneFiles: 0, status: 'queued', msg: '等待中', cancelled: false, ...spec }
+    const task = {
+      id: newId(), spec, done: 0, total: 0, files: 0, doneFiles: 0, skipped: 0, overwritten: 0,
+      status: 'queued', msg: '等待中', cancelled: false, samples: [], ...spec
+    }
     tasks.unshift(task)
     while (tasks.length > 30) {
       const i = tasks.findLastIndex(t => t.status !== 'queued' && t.status !== 'active')
@@ -783,7 +862,8 @@ export function setupFolders (ctx) {
         try {
           await runTask(t)
           t.status = 'done'
-          t.msg = '完成'
+          const extra = [t.skipped && `跳过 ${t.skipped} 个`, t.overwritten && `覆盖 ${t.overwritten} 个`].filter(Boolean).join('，')
+          t.msg = '完成' + (extra ? `（${extra}）` : '')
         } catch (e) {
           t.status = t.cancelled || e?.name === 'AbortError' ? 'cancelled' : 'error'
           t.msg = t.status === 'cancelled' ? '已取消' : fsErr(e)
@@ -797,16 +877,154 @@ export function setupFolders (ctx) {
     }
   }
 
-  // ---------- 界面：左右两栏 ----------
-  const panes = {
-    local: { src: null, path: [], entries: [], sel: new Set(), loading: false, err: '' },
-    remote: { src: null, path: [], entries: [], sel: new Set(), loading: false, err: '' }
+  function retryTask (t) {
+    tasks.splice(tasks.indexOf(t), 1)
+    enqueue({ ...t.spec })
   }
+
+  // ---------- 本地存储：记住本机文件夹与共享文件夹（保存的是授权句柄，不是路径） ----------
+  const DB_NAME = 'ld-fs'
+  const DB_STORE = 'kv'
+  let dbP = null
+  function idb () {
+    if (!dbP) {
+      dbP = new Promise((resolve, reject) => {
+        const r = indexedDB.open(DB_NAME, 1)
+        r.onupgradeneeded = () => r.result.createObjectStore(DB_STORE)
+        r.onsuccess = () => resolve(r.result)
+        r.onerror = () => reject(r.error)
+      })
+    }
+    return dbP
+  }
+  async function kvGet (k) {
+    try {
+      const db = await idb()
+      return await new Promise((resolve, reject) => {
+        const q = db.transaction(DB_STORE).objectStore(DB_STORE).get(k)
+        q.onsuccess = () => resolve(q.result)
+        q.onerror = () => reject(q.error)
+      })
+    } catch { return undefined }
+  }
+  async function kvSet (k, v) {
+    try {
+      const db = await idb()
+      await new Promise((resolve, reject) => {
+        const t = db.transaction(DB_STORE, 'readwrite')
+        t.objectStore(DB_STORE).put(v, k)
+        t.oncomplete = resolve
+        t.onerror = () => reject(t.error)
+      })
+    } catch (e) { console.warn('[fs] 保存失败', e) }
+  }
+
+  // 已授权直接返回；否则请求授权（需在点击等用户操作中调用）
+  async function ensurePerm (handle, mode, ask = true) {
+    if (typeof handle.queryPermission !== 'function') return true
+    if ((await handle.queryPermission({ mode }).catch(() => 'denied')) === 'granted') return true
+    if (!ask || typeof handle.requestPermission !== 'function') return false
+    return (await handle.requestPermission({ mode }).catch(() => 'denied')) === 'granted'
+  }
+
+  // 常用本机文件夹：[{ handle, name, isDefault }]
+  let recent = []
+  async function sameEntry (a, b) { try { return await a.isSameEntry(b) } catch { return false } }
+
+  async function rememberLocal (handle) {
+    let isDefault = false
+    const rest = []
+    for (const r of recent) {
+      if (await sameEntry(r.handle, handle)) isDefault = r.isDefault
+      else rest.push(r)
+    }
+    recent = [{ handle, name: handle.name, isDefault }, ...rest].slice(0, RECENT_MAX)
+    kvSet('recentLocal', recent)
+  }
+
+  async function useLocal (handle) {
+    if (!(await ensurePerm(handle, 'readwrite'))) { toast('未获得访问授权'); return }
+    panes.local.src = localSource(handle)
+    await rememberLocal(handle)
+    navigate('local', [])
+  }
+
+  async function pickLocal () {
+    const h = await pickDir({ id: 'ld-local', mode: 'readwrite', startIn: 'downloads' })
+    if (h) await useLocal(h)
+  }
+
+  async function toggleDefault () {
+    const src = panes.local.src
+    if (!src) return
+    let on = false
+    for (const r of recent) {
+      const same = await sameEntry(r.handle, src.handle)
+      r.isDefault = same ? !r.isDefault : false
+      if (same) on = r.isDefault
+    }
+    kvSet('recentLocal', recent)
+    toast(on ? `已设为默认下载位置：${src.rootName}` : '已取消默认下载位置')
+    renderPane('local')
+  }
+
+  const isDefaultLocal = () => recent.some(r => r.isDefault && panes.local.src && r.name === panes.local.src.rootName)
+
+  // 上次的共享：页面刷新后需要用户点一下恢复（浏览器要求重新确认授权）
+  let pendingShares = [] // [{ id, name, handle, writable }]
+  function saveShares () {
+    const list = [...shares.values()].filter(s => !s.mem).map(s => ({ id: s.id, name: s.name, handle: s.handle, writable: s.writable }))
+    kvSet('savedShares', [...list, ...pendingShares])
+  }
+
+  async function restoreShare (p, ask = true) {
+    if (!(await ensurePerm(p.handle, p.writable ? 'readwrite' : 'read', ask))) {
+      if (ask) toast(`未获得「${p.name}」的授权`)
+      return false
+    }
+    pendingShares = pendingShares.filter(x => x !== p)
+    shares.set(p.id, { id: p.id, name: p.name, handle: p.handle, writable: p.writable })
+    publishShares()
+    log(`恢复共享「${p.name}」（${p.writable ? '可读写' : '只读'}）`)
+    return true
+  }
+
+  async function restoreAll () {
+    for (const p of [...pendingShares]) await restoreShare(p)
+  }
+
+  function forgetShare (p) {
+    pendingShares = pendingShares.filter(x => x !== p)
+    saveShares()
+    renderMyShares()
+  }
+
+  // ---------- 界面状态 ----------
+  const newPane = () => ({ src: null, path: [], entries: [], sel: new Set(), anchor: null, loading: false, err: '', sort: { key: 'name', dir: 1 }, filter: '' })
+  const panes = { local: newPane(), remote: newPane() }
+  let focusPane = 'remote'
+  let sharesOpen = false
+  let tasksOpen = false
 
   function cleanEntries (list) {
     if (!Array.isArray(list)) return []
     return list.filter(e => e && segOk(e.name) && (e.kind === 'dir' || e.kind === 'file'))
       .map(e => ({ name: e.name, kind: e.kind, size: sizeOf(e.size), mtime: sizeOf(e.mtime) }))
+  }
+
+  // 排序（文件夹始终在前）+ 名称筛选
+  function viewEntries (which) {
+    const p = panes[which]
+    const f = p.filter.trim().toLowerCase()
+    const list = f ? p.entries.filter(e => e.name.toLowerCase().includes(f)) : p.entries.slice()
+    const { key, dir } = p.sort
+    const byName = (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
+    list.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+      const d = key === 'size' ? a.size - b.size : key === 'mtime' ? a.mtime - b.mtime : byName(a, b)
+      return (d || byName(a, b)) * dir
+    })
+    return list
   }
 
   async function loadPane (which) {
@@ -835,14 +1053,58 @@ export function setupFolders (ctx) {
     const p = panes[which]
     p.path = path
     p.sel.clear()
+    p.anchor = null
+    p.filter = ''
     loadPane(which)
   }
 
-  async function pickLocal () {
-    const h = await pickDir({ id: 'ld-local', mode: 'readwrite' })
-    if (!h) return
-    panes.local.src = localSource(h)
-    navigate('local', [])
+  const goUp = which => { const p = panes[which]; if (p.src && p.path.length) navigate(which, p.path.slice(0, -1)) }
+  const pathLabel = (src, path) => [src.rootName, ...path].join('/')
+
+  // 地址栏：可粘贴「根目录/子目录」或「子目录\子目录」，不存在时可选择新建
+  async function gotoAddress (which, text) {
+    const p = panes[which]
+    if (!p.src) return
+    let segs = String(text || '').replace(/\\/g, '/').split('/').map(s => s.trim()).filter(Boolean)
+    if (segs[0] === p.src.rootName) segs = segs.slice(1)
+    if (!segs.every(segOk)) { toast('路径中包含无效的名称'); renderPane(which); return }
+    // 逐级检查，找到第一个不存在的位置
+    let i = 0
+    for (; i < segs.length; i++) {
+      const kind = await p.src.exists(segs.slice(0, i), segs[i]).catch(() => null)
+      if (kind === 'file') { toast(`「${segs[i]}」是文件，不是文件夹`); renderPane(which); return }
+      if (kind !== 'dir') break
+    }
+    if (i < segs.length) {
+      if (!p.src.writable) { toast(`「${segs.slice(0, i + 1).join('/')}」不存在`); renderPane(which); return }
+      if (!confirm(`「${segs.slice(i).join('/')}」不存在，是否新建？`)) { renderPane(which); return }
+      try {
+        const real = segs.slice(0, i)
+        for (; i < segs.length; i++) real.push(await p.src.mkdir([...real], segs[i]))
+        segs = real
+      } catch (e) {
+        toast('新建失败：' + fsErr(e))
+        renderPane(which)
+        return
+      }
+    }
+    navigate(which, segs)
+  }
+
+  async function makeDir (which) {
+    const p = panes[which]
+    if (!p.src?.writable) return
+    const name = prompt('新文件夹名称')
+    if (name == null || !name.trim()) return
+    try {
+      const real = await p.src.mkdir([...p.path], name.trim())
+      toast(`已创建「${real}」`)
+      await loadPane(which)
+      p.sel = new Set([real])
+      renderPane(which)
+    } catch (e) {
+      toast('创建失败：' + fsErr(e))
+    }
   }
 
   function selectRemote (key) {
@@ -852,219 +1114,434 @@ export function setupFolders (ctx) {
     navigate('remote', [])
   }
 
-  function crumbs (which) {
-    const p = panes[which]
-    const box = el('div', { class: 'fs-crumbs' })
-    box.append(el('button', { class: 'crumb', text: p.src.rootName, onclick: () => navigate(which, []) }))
-    p.path.forEach((seg, i) => {
-      box.append(el('span', { class: 'sep', text: '›' }))
-      box.append(el('button', { class: 'crumb', text: seg, onclick: () => navigate(which, p.path.slice(0, i + 1)) }))
+  const selected = which => panes[which].entries.filter(e => panes[which].sel.has(e.name))
+  const describe = items => (items.length === 1 ? `「${items[0].name}」` : `${items.length} 项`)
+  const sumSize = items => items.reduce((a, e) => a + (e.kind === 'file' ? e.size : 0), 0)
+
+  // ---------- 传输动作 ----------
+  // 下载：对方 → 本机当前目录（或指定子目录）；未选本机文件夹时走浏览器下载
+  function downloadItems (items, sub = null) {
+    const r = panes.remote
+    const l = panes.local
+    if (!r.src || !items.length) return
+    const dst = l.src || 'browser'
+    const dstPath = l.src ? [...l.path, ...(sub ? [sub] : [])] : []
+    const dstKey = l.src ? pathLabel(l.src, dstPath) : ''
+    enqueue({
+      label: `⬇ ${describe(items)} ← ${r.src.title}` + (l.src ? ` → 本机/${dstKey}` : '（浏览器下载）'),
+      src: r.src, srcPath: [...r.path], items, dst, dstPath,
+      zipName: items.length === 1 ? items[0].name : (r.path[r.path.length - 1] || r.src.rootName),
+      onDone: () => { if (l.src && l.src === dst) loadPane('local') }
     })
-    return box
+  }
+
+  // 上传：本机选中项 / 选取或拖入的文件 → 对方当前目录（或指定子目录）
+  function uploadTo (spec, sub = null) {
+    const r = panes.remote
+    if (!r.src) { toast('请先选择对方的共享文件夹'); return }
+    if (!r.src.writable) { toast('对方是只读共享，不能上传'); return }
+    const dst = r.src
+    const dstPath = [...r.path, ...(sub ? [sub] : [])]
+    enqueue({
+      ...spec, dst, dstPath,
+      label: `⬆ ${spec.desc} → ${dst.title}/${dstPath.join('/')}`,
+      onDone: () => { if (r.src === dst) loadPane('remote') }
+    })
+  }
+
+  // 本机内部复制：拖入的文件 → 本机当前目录
+  function copyToLocal (picked, desc, sub = null) {
+    const l = panes.local
+    if (!l.src) return
+    const dst = l.src
+    const dstPath = [...l.path, ...(sub ? [sub] : [])]
+    enqueue({ picked, dst, dstPath, label: `📥 ${desc} → 本机/${pathLabel(dst, dstPath)}`, onDone: () => { if (l.src === dst) loadPane('local') } })
+  }
+
+  function doDownload () { const it = selected('remote'); if (it.length) downloadItems(it) }
+  function doUpload () {
+    const l = panes.local
+    const it = selected('local')
+    if (l.src && it.length) uploadTo({ src: l.src, srcPath: [...l.path], items: it, desc: describe(it) })
+  }
+
+  const pickedDesc = picked => {
+    const top = new Set(picked.map(p => p.rel[0]))
+    return top.size === 1 ? `「${[...top][0]}」` : `${picked.length} 个文件`
+  }
+
+  // 从系统拖入：优先用 FileSystemHandle（可拿到整个文件夹），否则用 webkitGetAsEntry，最后退回文件列表
+  function collectDrop (dt) {
+    const items = [...(dt.items || [])].filter(i => i.kind === 'file')
+    const handles = items.map(i => (typeof i.getAsFileSystemHandle === 'function' ? i.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null)))
+    const entries = items.map(i => (typeof i.webkitGetAsEntry === 'function' ? i.webkitGetAsEntry() : null))
+    const files = [...(dt.files || [])]
+    return (async () => {
+      const out = []
+      for (let k = 0; k < items.length; k++) {
+        const h = await handles[k]
+        if (h) await collectHandle(h, [], out)
+        else if (entries[k]) await collectEntry(entries[k], [], out)
+      }
+      if (!out.length) for (const f of files) out.push({ rel: [f.name], file: f })
+      return out.filter(p => pathOk(p.rel))
+    })()
+  }
+
+  async function collectHandle (h, base, out) {
+    if (out.length >= MAX_WALK) throw new Error(`文件过多（超过 ${MAX_WALK} 个）`)
+    if (h.kind === 'file') { out.push({ rel: [...base, h.name], file: await h.getFile() }); return }
+    if (base.length > MAX_DEPTH) throw new Error('文件夹层级过深')
+    for await (const [, c] of h.entries()) await collectHandle(c, [...base, h.name], out)
+  }
+
+  async function collectEntry (en, base, out) {
+    if (out.length >= MAX_WALK) throw new Error(`文件过多（超过 ${MAX_WALK} 个）`)
+    if (en.isFile) {
+      out.push({ rel: [...base, en.name], file: await new Promise((resolve, reject) => en.file(resolve, reject)) })
+      return
+    }
+    if (base.length > MAX_DEPTH) throw new Error('文件夹层级过深')
+    const reader = en.createReader()
+    for (;;) {
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject))
+      if (!batch.length) break
+      for (const c of batch) await collectEntry(c, [...base, en.name], out)
+    }
+  }
+
+  // ---------- 预览：图片/视频/音频/PDF/文本直接打开，视频音频边下边播 ----------
+  function previewEntry (which, e) {
+    const p = panes[which]
+    const src = p.src
+    if (!src || e.kind !== 'file') return
+    const path = [...p.path, e.name]
+    let readerP = null
+    const reader = () => (readerP = readerP || src.openRead(path, e.size))
+    openPreview({
+      id: `fs:${src.key}:${path.join('/')}:${e.size}:${e.mtime}`,
+      name: e.name,
+      size: e.size,
+      local: src.kind === 'local',
+      readChunk: async idx => (await reader()).readChunk(idx),
+      getBlob: async () => {
+        if (src.getFile) return src.getFile(path)
+        const parts = []
+        await pipe(await reader(), e.size, { writeChunk: async (pos, d) => { parts.push(d) } }, { cancelled: false, done: 0 })
+        return new Blob(parts)
+      }
+    })
+  }
+
+  // 双击 / 回车：文件夹进入；可预览的文件打开预览；其他文件在对方栏下载
+  function openEntry (which, e) {
+    if (e.kind === 'dir') { navigate(which, [...panes[which].path, e.name]); return }
+    if (canPreview(e.name)) { previewEntry(which, e); return }
+    if (which === 'remote') downloadItems([e])
+  }
+
+  // ---------- 界面部件 ----------
+  const paneBox = which => $(which === 'local' ? '#fsLocal' : '#fsRemote')
+
+  function btn (text, onclick, { disabled = false, primary = false, title, cond } = {}) {
+    const b = el('button', { class: 'btn small' + (primary ? ' primary' : ''), text, onclick, title, 'data-cond': cond })
+    b.disabled = disabled || (cond ? !canDo(cond) : false)
+    return b
+  }
+  const iconBtn = (text, title, onclick, opts = {}) => {
+    const b = btn(text, onclick, { ...opts, title })
+    b.classList.add('fs-icon')
+    return b
+  }
+
+  // 依赖选中状态的按钮：dl=下载选中，up=上传选中
+  function canDo (cond) {
+    const l = panes.local
+    const r = panes.remote
+    if (cond === 'dl') return !!r.src && r.sel.size > 0
+    if (cond === 'up') return !!l.src && l.sel.size > 0 && !!r.src?.writable
+    return true
   }
 
   function fileIcon (e) {
     if (e.kind === 'dir') return '📁'
     const n = e.name.toLowerCase()
-    if (/\.(jpe?g|png|gif|webp|bmp|heic|svg)$/.test(n)) return '🖼️'
-    if (/\.(mp4|mov|mkv|avi|webm)$/.test(n)) return '🎬'
-    if (/\.(mp3|wav|flac|m4a|aac)$/.test(n)) return '🎵'
+    if (/\.(jpe?g|png|gif|webp|bmp|heic|svg|avif)$/.test(n)) return '🖼️'
+    if (/\.(mp4|mov|mkv|avi|webm|m4v)$/.test(n)) return '🎬'
+    if (/\.(mp3|wav|flac|m4a|aac|ogg)$/.test(n)) return '🎵'
     if (/\.(zip|rar|7z|tar|gz)$/.test(n)) return '📦'
     if (/\.pdf$/.test(n)) return '📕'
     if (/\.(docx?|xlsx?|pptx?|wps)$/.test(n)) return '📘'
-    return '📄'
+    if (/\.(txt|md|log|json|csv|xml|ini)$/.test(n)) return '📄'
+    return '📎'
   }
 
-  function listView (which) {
+  function statusText (which) {
     const p = panes[which]
-    const box = el('div', { class: 'fs-list' })
+    const sel = selected(which)
+    if (sel.length) return `已选 ${sel.length} 项 · ${formatSize(sumSize(sel))}`
+    const list = viewEntries(which)
+    const dirs = list.filter(e => e.kind === 'dir').length
+    const tip = isMobile ? '' : which === 'remote' ? '　｜　双击预览或下载，可把文件拖进来上传' : '　｜　可把文件拖到右侧上传'
+    return `${list.length} 项（文件夹 ${dirs}，文件 ${list.length - dirs}）${p.filter ? '（已筛选）' : ''}${tip}`
+  }
+
+  // 只更新选中样式，不重建列表（保证双击、拖拽不被打断）
+  function paintSel (which) {
+    const box = paneBox(which)
+    const p = panes[which]
+    for (const r of box.querySelectorAll('.fs-row[data-name]')) {
+      const on = p.sel.has(r.dataset.name)
+      r.classList.toggle('sel', on)
+      const c = r.querySelector('input')
+      if (c) c.checked = on
+    }
+    const all = box.querySelector('.fs-head-cb')
+    if (all) { const v = viewEntries(which); all.checked = v.length > 0 && v.every(e => p.sel.has(e.name)) }
+    const st = box.querySelector('.fs-status')
+    if (st) st.textContent = statusText(which)
+    for (const b of document.querySelectorAll('#fsView [data-cond]')) b.disabled = !canDo(b.dataset.cond)
+  }
+
+  function clickRow (which, e, idx, list, ev) {
+    focusPane = which
+    const p = panes[which]
+    if (isMobile) {
+      // 手机：已有选中时点按切换选中；否则点文件夹进入、点文件预览
+      if (p.sel.size) { p.sel.has(e.name) ? p.sel.delete(e.name) : p.sel.add(e.name) } else if (e.kind === 'dir') { navigate(which, [...p.path, e.name]); return } else if (canPreview(e.name)) { previewEntry(which, e); return } else p.sel.add(e.name)
+    } else if (ev.shiftKey && p.anchor) {
+      const a = list.findIndex(x => x.name === p.anchor)
+      const [s, t] = a < idx ? [a, idx] : [idx, a]
+      if (!(ev.ctrlKey || ev.metaKey)) p.sel.clear()
+      for (let i = Math.max(0, s); i <= t; i++) p.sel.add(list[i].name)
+    } else if (ev.ctrlKey || ev.metaKey) {
+      p.sel.has(e.name) ? p.sel.delete(e.name) : p.sel.add(e.name)
+      p.anchor = e.name
+    } else {
+      p.sel = new Set([e.name])
+      p.anchor = e.name
+    }
+    paintSel(which)
+  }
+
+  function rowEl (which, e, idx, list) {
+    const p = panes[which]
+    const cb = el('input', { type: 'checkbox' })
+    cb.checked = p.sel.has(e.name)
+    cb.addEventListener('click', ev => {
+      ev.stopPropagation()
+      cb.checked ? p.sel.add(e.name) : p.sel.delete(e.name)
+      p.anchor = e.name
+      paintSel(which)
+    })
+    const acts = el('span', { class: 'fs-acts' })
+    const stop = fn => ev => { ev.stopPropagation(); fn() }
+    if (e.kind === 'file' && canPreview(e.name)) acts.append(iconBtn('👁', '预览', stop(() => previewEntry(which, e))))
+    if (which === 'remote') acts.append(iconBtn('⬇', panes.local.src ? '下载到本机当前目录' : '下载', stop(() => downloadItems([e]))))
+    if (which === 'local' && panes.remote.src?.writable) acts.append(iconBtn('⬆', '上传到对方当前目录', stop(() => uploadTo({ src: p.src, srcPath: [...p.path], items: [e], desc: `「${e.name}」` }))))
+    const row = el('div', { class: 'fs-row' + (cb.checked ? ' sel' : ''), draggable: isMobile ? null : 'true', 'data-name': e.name, 'data-kind': e.kind },
+      cb,
+      el('span', { class: 'fs-ico', text: fileIcon(e) }),
+      el('span', { class: 'fs-name', text: e.name, title: e.name }),
+      el('span', { class: 'fs-size', text: e.kind === 'dir' ? '' : formatSize(e.size) }),
+      el('span', { class: 'fs-time', text: e.mtime ? formatTime(e.mtime) : '' }),
+      acts)
+    row.addEventListener('click', ev => clickRow(which, e, idx, list, ev))
+    row.addEventListener('dblclick', () => openEntry(which, e))
+    // 手机长按：进入多选
+    row.addEventListener('contextmenu', ev => {
+      if (!isMobile) return
+      ev.preventDefault()
+      p.sel.has(e.name) ? p.sel.delete(e.name) : p.sel.add(e.name)
+      paintSel(which)
+    })
+    row.addEventListener('dragstart', ev => {
+      if (!p.sel.has(e.name)) { p.sel = new Set([e.name]); p.anchor = e.name; paintSel(which) }
+      ev.dataTransfer.setData('application/x-ld-fs', which)
+      ev.dataTransfer.effectAllowed = 'copy'
+    })
+    return row
+  }
+
+  function headEl (which, list) {
+    const p = panes[which]
+    const cb = el('input', { type: 'checkbox', class: 'fs-head-cb', title: '全选（Ctrl+A）' })
+    cb.checked = list.length > 0 && list.every(e => p.sel.has(e.name))
+    cb.addEventListener('change', () => {
+      if (cb.checked) list.forEach(e => p.sel.add(e.name))
+      else p.sel.clear()
+      paintSel(which)
+    })
+    const col = (key, text, cls) => el('button', {
+      class: 'fs-col ' + cls,
+      title: '点击排序',
+      onclick: () => { p.sort = p.sort.key === key ? { key, dir: -p.sort.dir } : { key, dir: 1 }; renderList(which) }
+    }, text + (p.sort.key === key ? (p.sort.dir > 0 ? ' ▲' : ' ▼') : ''))
+    return el('div', { class: 'fs-row fs-row-head' }, cb, el('span', { class: 'fs-ico' }),
+      col('name', '名称', 'fs-name'), col('size', '大小', 'fs-size'), col('mtime', '修改时间', 'fs-time'), el('span', { class: 'fs-acts' }))
+  }
+
+  function tableEl (which) {
+    const p = panes[which]
+    const box = el('div', { class: 'fs-table' })
     if (p.loading) { box.append(el('div', { class: 'fs-empty', text: '加载中…' })); return box }
     if (p.err) { box.append(el('div', { class: 'fs-empty err', text: '⚠️ ' + p.err })); return box }
-    if (!p.entries.length) { box.append(el('div', { class: 'fs-empty', text: '空文件夹' })); return box }
-    const all = p.entries.length > 0 && p.entries.every(e => p.sel.has(e.name))
-    const head = el('label', { class: 'fs-row fs-row-head' })
-    const allBox = el('input', { type: 'checkbox' })
-    allBox.checked = all
-    allBox.addEventListener('change', () => {
-      if (allBox.checked) p.entries.forEach(e => p.sel.add(e.name))
-      else p.sel.clear()
-      renderPane(which)
-    })
-    head.append(allBox, el('span', { class: 'fs-name', text: `全选（${p.entries.length} 项，已选 ${p.sel.size}）` }))
-    box.append(head)
-    for (const e of p.entries) {
-      const cb = el('input', { type: 'checkbox' })
-      cb.checked = p.sel.has(e.name)
-      cb.addEventListener('click', ev => ev.stopPropagation())
-      cb.addEventListener('change', () => { cb.checked ? p.sel.add(e.name) : p.sel.delete(e.name); renderPane(which) })
-      const row = el('div', { class: 'fs-row' + (p.sel.has(e.name) ? ' sel' : ''), title: e.name },
-        cb,
-        el('span', { class: 'fs-ico', text: fileIcon(e) }),
-        el('span', { class: 'fs-name', text: e.name }),
-        el('span', { class: 'fs-meta', text: e.kind === 'dir' ? '' : formatSize(e.size) }),
-        el('span', { class: 'fs-meta fs-time', text: e.mtime ? formatTime(e.mtime) : '' }))
-      // 点文件夹进入，点文件切换选中
-      row.addEventListener('click', () => {
-        if (e.kind === 'dir') navigate(which, [...p.path, e.name])
-        else { p.sel.has(e.name) ? p.sel.delete(e.name) : p.sel.add(e.name); renderPane(which) }
-      })
-      box.append(row)
+    const list = viewEntries(which)
+    box.append(headEl(which, list))
+    if (!list.length) {
+      box.append(el('div', { class: 'fs-empty', text: p.filter ? '没有匹配的文件' : (isMobile ? '空文件夹' : '空文件夹，可以把文件拖到这里') }))
+      return box
     }
+    list.forEach((e, i) => box.append(rowEl(which, e, i, list)))
     return box
   }
 
-  const btn = (text, onclick, { disabled = false, primary = false, title } = {}) => {
-    const b = el('button', { class: 'btn small' + (primary ? ' primary' : ''), text, onclick, title })
-    b.disabled = disabled
-    return b
+  function renderList (which) {
+    const box = paneBox(which)
+    const t = box.querySelector('.fs-table')
+    if (t) t.replaceWith(tableEl(which))
+    paintSel(which)
   }
 
-  const selected = which => panes[which].entries.filter(e => panes[which].sel.has(e.name))
-  const pathLabel = (src, path) => [src.rootName, ...path].join('/')
+  function toolbar (which) {
+    const p = panes[which]
+    const addr = el('input', { class: 'input fs-addr', title: '可直接输入或粘贴路径，回车跳转' })
+    addr.value = pathLabel(p.src, p.path)
+    addr.addEventListener('focus', () => addr.select())
+    addr.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') { ev.preventDefault(); gotoAddress(which, addr.value) }
+      if (ev.key === 'Escape') { addr.value = pathLabel(p.src, p.path); addr.blur() }
+    })
+    const filter = el('input', { class: 'input fs-filter', placeholder: '🔍 筛选' })
+    filter.value = p.filter
+    filter.addEventListener('input', () => { p.filter = filter.value; renderList(which) })
+    const items = [iconBtn('↑', '上一级（Backspace）', () => goUp(which), { disabled: !p.path.length }), addr]
+    if (which === 'remote') items.push(el('span', { class: 'fs-mode-tag' + (p.src.writable ? ' rw' : ''), text: p.src.writable ? '可读写' : '只读' }))
+    items.push(filter, iconBtn('⟳', '刷新', () => loadPane(which)))
+    if (p.src.writable) items.push(iconBtn('＋', '新建文件夹', () => makeDir(which)))
+    if (which === 'remote' && p.src.writable && !isMobile) {
+      items.push(iconBtn('⬆', '选择文件上传到当前目录', () => $('#fsPickFiles').click()))
+      items.push(iconBtn('📂', '选择整个文件夹上传到当前目录', () => $('#fsPickDir').click()))
+    }
+    return el('div', { class: 'fs-toolbar' }, ...items)
+  }
+
+  function localHead () {
+    const p = panes.local
+    const head = el('div', { class: 'fs-pane-head' }, el('b', { text: '💻 本机' }))
+    if (!fsOk()) return head
+    if (recent.length) {
+      const sel = el('select', { class: 'input fs-recent', title: '常用文件夹' })
+      sel.append(el('option', { value: '', text: '常用文件夹…' }))
+      recent.forEach((r, i) => {
+        const o = el('option', { value: String(i), text: (r.isDefault ? '★ ' : '') + r.name })
+        if (p.src && p.src.rootName === r.name) o.selected = true
+        sel.append(o)
+      })
+      sel.addEventListener('change', () => { const r = recent[Number(sel.value)]; if (r) useLocal(r.handle) })
+      head.append(sel)
+    }
+    head.append(btn('＋ 选择文件夹', pickLocal))
+    if (p.src) head.append(btn(isDefaultLocal() ? '★ 默认下载位置' : '☆ 设为默认', toggleDefault, { title: '下次打开页面自动使用这个文件夹' }))
+    return head
+  }
+
+  function remoteHead () {
+    const head = el('div', { class: 'fs-pane-head' }, el('b', { text: '🌐 对方' }))
+    const list = remoteShares()
+    const cur = panes.remote.src?.key
+    const chips = el('div', { class: 'fs-chips' })
+    for (const r of list) {
+      const k = r.uid + '|' + r.share.id
+      chips.append(el('button', { class: 'fs-chip' + (k === cur ? ' active' : ''), title: r.share.writable ? '可读写' : '只读', onclick: () => selectRemote(k) },
+        `${nameOf(r.uid)} / ${r.share.name}`))
+    }
+    head.append(chips)
+    return head
+  }
+
+  function localEmpty () {
+    if (!fsOk()) {
+      return el('div', { class: 'fs-empty' }, el('p', { text: unsupportedText() }),
+        el('p', { text: '不影响使用：下载会走浏览器下载（多个文件打包为 ZIP），上传请在「对方」里点「上传」。' }))
+    }
+    const def = recent.find(r => r.isDefault) || recent[0]
+    return el('div', { class: 'fs-empty' },
+      el('p', { text: '选择一个本机文件夹：下载的文件直接存进去，也可以从这里拖文件到对方。浏览器会记住它，下次一点就能恢复。' }),
+      el('div', { class: 'fs-actions center' },
+        def ? btn(`恢复「${def.name}」`, () => useLocal(def.handle), { primary: true }) : null,
+        btn('＋ 选择本机文件夹', pickLocal, { primary: !def })))
+  }
+
+  function remoteEmpty () {
+    const n = remoteShares().length
+    return el('div', { class: 'fs-empty' }, el('p', {
+      text: n ? '点上方选择要访问的共享文件夹。' : '还没有设备共享文件夹。请对方打开「📁 文件夹」→「我共享的」添加共享。'
+    }))
+  }
+
+  function mobileBar (which) {
+    const p = panes[which]
+    if (!isMobile || !p.src) return null
+    const items = which === 'remote'
+      ? [btn('⬇ 下载', doDownload, { primary: true, cond: 'dl' }),
+          p.src.writable ? btn('⬆ 上传', () => $('#fsPickFiles').click()) : null,
+          p.src.writable ? btn('＋ 新建', () => makeDir('remote')) : null]
+      : [btn('⬆ 上传到对方', doUpload, { primary: true, cond: 'up' }), btn('＋ 新建', () => makeDir('local'))]
+    return el('div', { class: 'fs-mbar' }, ...items)
+  }
 
   function renderPane (which) {
-    const box = $(which === 'local' ? '#fsLocal' : '#fsRemote')
     const p = panes[which]
-    const head = el('div', { class: 'fs-pane-head' })
-    const parts = [head]
-
-    if (which === 'local') {
-      head.append(el('b', { text: '💻 本机文件夹' }))
-      if (!fsOk()) {
-        parts.push(el('div', { class: 'fs-empty' },
-          el('p', { text: unsupportedText() }),
-          el('p', { text: '不影响使用：下载会走浏览器下载（多个文件打包为 ZIP），上传请在「对方的文件夹」里点「上传文件」。' })))
-      } else if (!p.src) {
-        parts.push(el('div', { class: 'fs-empty' },
-          el('p', { text: '选择一个本机文件夹，下载的文件会直接存进去，也可以从这里选文件上传给对方。' }),
-          btn('选择本机文件夹', pickLocal, { primary: true })))
-      } else {
-        head.append(btn('更换', pickLocal))
-        parts.push(crumbs(which), listView(which))
-        const r = panes.remote.src
-        const canUp = !!r && r.writable && p.sel.size > 0
-        parts.push(el('div', { class: 'fs-actions' },
-          btn(`上传选中 → ${r ? '对方当前目录' : '（先选对方文件夹）'}`, () => uploadSelected(), { primary: true, disabled: !canUp, title: r && !r.writable ? '对方是只读共享' : '' }),
-          btn('新建文件夹', () => makeDir('local')),
-          btn('刷新', () => loadPane('local'))))
-      }
-    } else {
-      head.append(el('b', { text: '🌐 对方的文件夹' }))
-      const list = remoteShares()
-      if (!list.length) {
-        parts.push(el('div', { class: 'fs-empty', text: '还没有设备共享文件夹。让对方打开「📁 文件夹」→「我共享的」添加共享。' }))
-      } else {
-        const sel = el('select', { class: 'input fs-select' })
-        sel.append(el('option', { value: '', text: '选择要访问的共享文件夹…' }))
-        for (const r of list) {
-          const o = el('option', { value: r.uid + '|' + r.share.id, text: `${nameOf(r.uid)} / ${r.share.name}${r.share.writable ? '（可读写）' : '（只读）'}` })
-          if (p.src && p.src.key === o.value) o.selected = true
-          sel.append(o)
-        }
-        sel.addEventListener('change', () => selectRemote(sel.value))
-        parts.push(sel)
-        if (p.src) parts.push(...remoteBody())
-      }
-    }
-    box.replaceChildren(...parts)
+    const parts = [which === 'local' ? localHead() : remoteHead()]
+    if (!p.src) parts.push(which === 'local' ? localEmpty() : remoteEmpty())
+    else parts.push(toolbar(which), tableEl(which), el('div', { class: 'fs-status', text: statusText(which) }), mobileBar(which))
+    paneBox(which).replaceChildren(...parts.filter(Boolean))
+    if (which === 'local') renderMid() // 中间按钮文字取决于是否已选本机文件夹
+    for (const b of document.querySelectorAll('#fsView [data-cond]')) b.disabled = !canDo(b.dataset.cond)
   }
 
-  function remoteBody () {
-    const p = panes.remote
-    const w = p.src.writable
+  // 电脑端两栏中间的传输按钮
+  function renderMid () {
+    const box = $('#fsMid')
+    if (!box) return
     const l = panes.local.src
-    const dlTo = l ? `下载到本机「${pathLabel(l, panes.local.path)}」` : '下载（浏览器下载）'
-    return [
-      el('div', { class: 'fs-mode' + (w ? ' rw' : ''), text: w ? '可读写：可以下载、上传、新建文件夹' : '只读：只能浏览和下载' }),
-      crumbs('remote'),
-      listView('remote'),
-      el('div', { class: 'fs-actions' },
-        btn('⬇ ' + dlTo, downloadSelected, { primary: true, disabled: p.sel.size === 0 }),
-        btn('⬆ 上传文件', () => $('#fsPickFiles').click(), { disabled: !w }),
-        btn('⬆ 上传文件夹', () => $('#fsPickDir').click(), { disabled: !w }),
-        btn('新建文件夹', () => makeDir('remote'), { disabled: !w }),
-        btn('刷新', () => loadPane('remote')))
-    ]
-  }
-
-  function describe (items) {
-    return items.length === 1 ? `「${items[0].name}」` : `${items.length} 项`
-  }
-
-  function downloadSelected () {
-    const r = panes.remote
-    const items = selected('remote')
-    if (!r.src || !items.length) return
-    const l = panes.local
-    const dst = l.src || 'browser'
-    const dstPath = [...l.path]
-    const dstKey = l.src ? pathLabel(l.src, dstPath) : ''
-    enqueue({
-      label: `⬇ ${describe(items)} ← ${r.src.title}` + (l.src ? ` → 本机/${dstKey}` : ''),
-      src: r.src, srcPath: [...r.path], items, dst, dstPath,
-      zipName: items.length === 1 ? items[0].name : (r.path[r.path.length - 1] || r.src.rootName),
-      onDone: () => { if (l.src && pathLabel(l.src, l.path) === dstKey) loadPane('local') }
-    })
-    r.sel.clear()
-    renderPane('remote')
-  }
-
-  function uploadTo (spec) {
-    const r = panes.remote
-    if (!r.src?.writable) { toast('对方是只读共享'); return }
-    const dstPath = [...r.path]
-    const key = r.src.key + '|' + dstPath.join('/')
-    enqueue({
-      ...spec, dst: r.src, dstPath,
-      label: `⬆ ${spec.desc} → ${r.src.title}/${dstPath.join('/')}`,
-      onDone: () => { if (r.src && r.src.key + '|' + r.path.join('/') === key) loadPane('remote') }
-    })
-  }
-
-  function uploadSelected () {
-    const l = panes.local
-    const items = selected('local')
-    if (!l.src || !items.length) return
-    uploadTo({ src: l.src, srcPath: [...l.path], items, desc: describe(items) })
-    l.sel.clear()
-    renderPane('local')
-  }
-
-  async function makeDir (which) {
-    const p = panes[which]
-    if (!p.src) return
-    const name = prompt('新文件夹名称')
-    if (name == null || !name.trim()) return
-    try {
-      const real = await p.src.mkdir([...p.path], name.trim())
-      toast(`已创建「${real}」`)
-      loadPane(which)
-    } catch (e) {
-      toast('创建失败：' + fsErr(e))
-    }
+    box.replaceChildren(
+      btn('上传 →', doUpload, { primary: true, cond: 'up', title: '把左侧选中的项目上传到对方当前目录' }),
+      btn(l ? '← 下载' : '⬇ 下载', doDownload, { primary: true, cond: 'dl', title: l ? '下载到左侧本机当前目录' : '浏览器下载（多个文件打包为 ZIP）' }))
   }
 
   function renderMyShares () {
     const box = $('#fsShares')
     if (!box) return
-    const parts = [el('div', { class: 'fs-pane-head' }, el('b', { text: '📤 我共享的文件夹' }))]
+    const parts = [el('div', { class: 'fs-pane-head' }, el('b', { text: '📤 我共享的文件夹' }),
+      isMobile ? null : iconBtn('✕', '收起', () => { sharesOpen = false; renderAll() }))]
     const fileBtn = btn('＋ 共享选中的文件（只读）', () => $('#fsShareFiles').click(), { primary: !fsOk(), title: '所有浏览器可用：选中的文件会作为一个只读文件夹共享' })
     if (fsOk()) {
       parts.push(el('div', { class: 'fs-actions' },
         btn('＋ 共享文件夹（只读）', () => addShare(false), { primary: true }),
         btn('＋ 共享文件夹（可读写）', () => addShare(true)),
         fileBtn))
-      if (!shares.size) parts.push(el('div', { class: 'fs-empty', text: '可以添加多个文件夹，每个单独设置只读或可读写。关闭或刷新页面后共享自动停止。' }))
+      if (pendingShares.length) {
+        parts.push(el('div', { class: 'fs-pending' },
+          el('span', { text: `上次共享的 ${pendingShares.length} 个文件夹待恢复（浏览器要求确认授权）` }),
+          btn('全部恢复', restoreAll, { primary: true })))
+        for (const p of pendingShares) {
+          parts.push(el('div', { class: 'fs-share pending' },
+            el('span', { class: 'fs-ico', text: '⏸️' }), el('span', { class: 'fs-name', text: p.name }),
+            el('span', { class: 'fs-mode-tag' + (p.writable ? ' rw' : ''), text: p.writable ? '可读写' : '只读' }),
+            btn('恢复', () => restoreShare(p)), btn('忘记', () => forgetShare(p))))
+        }
+      }
+      if (!shares.size && !pendingShares.length) parts.push(el('div', { class: 'fs-empty', text: '可以添加多个文件夹，每个单独设置只读或可读写。浏览器会记住它们，刷新后一点就能恢复。' }))
     } else {
-      parts.push(el('div', { class: 'fs-empty' },
-        el('p', { text: unsupportedText() }),
+      parts.push(el('div', { class: 'fs-empty' }, el('p', { text: unsupportedText() }),
         el('p', { text: '当前浏览器仍可以共享选中的文件：别人能浏览和下载，但不能上传到你这里。' })))
       parts.push(el('div', { class: 'fs-actions' }, fileBtn))
     }
     for (const s of shares.values()) {
       parts.push(el('div', { class: 'fs-share' },
-        el('span', { class: 'fs-ico', text: s.mem ? '🗂️' : '📁' }),
-        el('span', { class: 'fs-name', text: s.name }),
+        el('span', { class: 'fs-ico', text: s.mem ? '🗂️' : '📁' }), el('span', { class: 'fs-name', text: s.name }),
         el('span', { class: 'fs-mode-tag' + (s.writable ? ' rw' : ''), text: s.writable ? '可读写' : '只读' }),
         s.mem ? null : btn(s.writable ? '改为只读' : '改为可读写', () => setWritable(s.id, !s.writable)),
         btn('停止共享', () => removeShare(s.id))))
@@ -1073,84 +1550,241 @@ export function setupFolders (ctx) {
       parts.push(el('div', { class: 'fs-log-title', text: '共享日志' }))
       parts.push(el('div', { class: 'fs-log' }, ...logs.map(l => el('div', { text: `${formatTime(l.time)}  ${l.text}` }))))
     }
-    box.replaceChildren(...parts)
+    box.replaceChildren(...parts.filter(Boolean))
   }
 
-  // ---------- 传输任务列表 ----------
+  // ---------- 重名处理对话框：改名 / 覆盖（二次确认）/ 跳过 ----------
+  function askConflict (name, kind, task) {
+    return new Promise(resolve => {
+      const all = el('input', { type: 'checkbox' })
+      all.checked = true
+      const mask = el('div', { class: 'fs-modal' })
+      const done = action => { mask.remove(); task.conflictClose = null; resolve({ action, all: all.checked }) }
+      task.conflictClose = () => done('skip')
+      const overwrite = btn('覆盖', () => {
+        const msg = all.checked
+          ? `确定覆盖「${name}」以及本次任务中后续所有重名文件吗？\n被覆盖的原文件无法恢复。`
+          : `确定覆盖「${name}」吗？\n原文件将被替换，无法恢复。`
+        if (confirm(msg)) done('overwrite')
+      }, { disabled: kind !== 'file', title: kind !== 'file' ? '同名的是文件夹，不能覆盖' : '' })
+      overwrite.classList.add('danger')
+      mask.append(el('div', { class: 'fs-modal-box' },
+        el('b', { text: `目标位置已有同名${kind === 'dir' ? '文件夹' : '文件'}` }),
+        el('div', { class: 'fs-modal-name', text: name }),
+        el('div', { class: 'fs-modal-sub', text: task.label }),
+        el('div', { class: 'fs-actions' }, btn('改名保存', () => done('rename'), { primary: true }), overwrite, btn('跳过', () => done('skip'))),
+        el('label', { class: 'fs-modal-all' }, all, el('span', { text: '本次任务中后续重名都按此处理' }))))
+      $('#fsView').append(mask)
+    })
+  }
+
+  // ---------- 传输任务栏：平时收起为一行，显示速度与剩余时间 ----------
   let taskRaf = 0
   function paintTask () {
     if (taskRaf) return
     taskRaf = requestAnimationFrame(() => { taskRaf = 0; renderTasks() })
   }
 
+  function speedOf (t) {
+    const now = performance.now()
+    const last = t.samples[t.samples.length - 1]
+    if (!last || now - last[0] > 200) t.samples.push([now, t.done])
+    while (t.samples.length > 2 && now - t.samples[0][0] > 3000) t.samples.shift()
+    const [t0, d0] = t.samples[0]
+    const dt = (now - t0) / 1000
+    return dt > 0.5 ? (t.done - d0) / dt : 0
+  }
+
+  function fmtLeft (sec) {
+    if (!Number.isFinite(sec) || sec < 0) return ''
+    if (sec < 60) return `${Math.ceil(sec)} 秒`
+    if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${Math.ceil(sec % 60)} 秒`
+    return `${Math.floor(sec / 3600)} 小时 ${Math.floor(sec % 3600 / 60)} 分`
+  }
+
+  function speedText (t) {
+    const s = speedOf(t)
+    if (!s) return ''
+    return ` · ${formatSize(s)}/s · 剩余 ${fmtLeft((t.total - t.done) / s)}`
+  }
+
+  function taskEl (t) {
+    const pct = t.total ? Math.min(100, Math.round(t.done / t.total * 100)) : (t.status === 'done' ? 100 : 0)
+    const info = t.status === 'active'
+      ? (t.msg || `${formatSize(t.done)} / ${formatSize(t.total)} · ${t.doneFiles}/${t.files} 个文件${speedText(t)}`)
+      : t.msg
+    const bar = el('div')
+    bar.style.width = (t.status === 'error' ? 100 : pct) + '%'
+    const live = t.status === 'queued' || t.status === 'active'
+    return el('div', { class: 'fs-task ' + t.status },
+      el('div', { class: 'fs-task-top' },
+        el('span', { class: 'fs-task-label', text: t.label, title: t.label }),
+        live ? btn('取消', () => {
+          t.cancelled = true
+          t.conflictClose?.()
+          if (t.status === 'queued') { t.status = 'cancelled'; t.msg = '已取消' }
+          renderTasks()
+        }) : null,
+        !live && (t.status === 'error' || t.status === 'cancelled') ? btn('重试', () => retryTask(t)) : null,
+        !live ? btn('移除', () => { tasks.splice(tasks.indexOf(t), 1); renderTasks() }) : null),
+      el('div', { class: 'prog-bar' }, bar),
+      el('div', { class: 'fs-task-info', text: info }))
+  }
+
   function renderTasks () {
     const box = $('#fsTasks')
     if (!box) return
     box.classList.toggle('hidden', !tasks.length)
-    const activeN = tasks.filter(t => t.status === 'active' || t.status === 'queued').length
-    const head = el('div', { class: 'fs-tasks-head' },
-      el('b', { text: `传输任务（进行中 ${activeN} / 共 ${tasks.length}）` }),
-      btn('清除已完成', () => {
+    box.classList.toggle('open', tasksOpen)
+    if (!tasks.length) { box.replaceChildren(); return }
+    const live = tasks.filter(t => t.status === 'active' || t.status === 'queued')
+    const done = tasks.filter(t => t.status === 'done').length
+    const err = tasks.filter(t => t.status === 'error').length
+    const cur = tasks.find(t => t.status === 'active')
+    const summary = cur
+      ? `${cur.label}　${cur.msg || `${formatSize(cur.done)} / ${formatSize(cur.total)}${speedText(cur)}`}`
+      : (live.length ? '等待中…' : (err ? '有任务失败，展开查看' : '全部完成'))
+    const pct = cur && cur.total ? Math.min(100, cur.done / cur.total * 100) : (live.length ? 0 : 100)
+    const bar = el('div')
+    bar.style.width = pct + '%'
+    const head = el('div', { class: 'fs-tasks-head', onclick: () => { tasksOpen = !tasksOpen; renderTasks() } },
+      el('b', { text: `传输 · 进行中 ${live.length} · 完成 ${done}` + (err ? ` · 失败 ${err}` : '') }),
+      el('span', { class: 'fs-tasks-sum', text: summary, title: summary }),
+      el('span', { class: 'fs-tasks-toggle', text: tasksOpen ? '收起 ▾' : '展开 ▴' }))
+    const parts = [head, el('div', { class: 'prog-bar fs-tasks-bar' + (err && !live.length ? ' err' : '') }, bar)]
+    if (tasksOpen) {
+      parts.push(el('div', { class: 'fs-task-tools' }, btn('清除已完成', () => {
         for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i].status !== 'active' && tasks[i].status !== 'queued') tasks.splice(i, 1)
         renderTasks()
-      }, { disabled: activeN === tasks.length }))
-    box.replaceChildren(head, ...tasks.map(t => {
-      const pct = t.total ? Math.min(100, Math.round(t.done / t.total * 100)) : (t.status === 'done' ? 100 : 0)
-      const info = t.msg && t.status !== 'active' ? t.msg : t.msg || `${formatSize(t.done)} / ${formatSize(t.total)} · ${t.doneFiles}/${t.files} 个文件`
-      const bar = el('div')
-      bar.style.width = (t.status === 'error' ? 100 : pct) + '%'
-      return el('div', { class: 'fs-task ' + t.status },
-        el('div', { class: 'fs-task-top' },
-          el('span', { class: 'fs-task-label', text: t.label, title: t.label }),
-          (t.status === 'queued' || t.status === 'active')
-            ? btn('取消', () => { t.cancelled = true; if (t.status === 'queued') { t.status = 'cancelled'; t.msg = '已取消' } renderTasks() })
-            : btn('移除', () => { tasks.splice(tasks.indexOf(t), 1); renderTasks() })),
-        el('div', { class: 'prog-bar' }, bar),
-        el('div', { class: 'fs-task-info', text: info }))
-    }))
+      }, { disabled: live.length === tasks.length })))
+      parts.push(el('div', { class: 'fs-task-list' }, ...tasks.map(taskEl)))
+    }
+    box.replaceChildren(...parts)
   }
 
-  // ---------- 打开 / 关闭、事件 ----------
+  // ---------- 整体渲染、打开 / 关闭 ----------
+  function switchTab (tab) {
+    $('#fsBody').dataset.tab = tab
+    for (const x of document.querySelectorAll('#fsTabs button')) x.classList.toggle('active', x.dataset.tab === tab)
+  }
+
   function renderAll () {
+    if (!$('#fsView')) return
     renderMyShares()
     renderPane('local')
     renderPane('remote')
+    renderMid()
     renderTasks()
     const n = remoteShares().length
-    const dot = $('#fsBtn .dot')
-    if (dot) dot.classList.toggle('hidden', n === 0)
+    onShareCount?.(n)
+    $('#fsBtn .dot')?.classList.toggle('hidden', n === 0)
+    const sb = $('#fsSharesBtn')
+    if (sb) sb.textContent = `📤 我共享的（${shares.size}${pendingShares.length && fsOk() ? ` · 待恢复 ${pendingShares.length}` : ''}）${sharesOpen ? ' ▴' : ' ▾'}`
+    $('#fsView').classList.toggle('shares-open', sharesOpen)
+    // 手机上不支持本机文件夹时隐藏「本机」标签
+    const lt = $('#fsTabs [data-tab=local]')
+    if (lt) lt.classList.toggle('hidden', !fsOk())
+    if (!fsOk() && $('#fsBody').dataset.tab === 'local') switchTab('remote')
   }
 
   function open () {
     $('#fsView').classList.remove('hidden')
     renderAll()
   }
-  function close () { $('#fsView').classList.add('hidden') }
+  function close () {
+    $('#fsView').classList.add('hidden')
+    sharesOpen = false
+  }
 
   $('#fsBtn').addEventListener('click', open)
   $('#fsClose').addEventListener('click', close)
-  for (const b of document.querySelectorAll('#fsTabs button')) {
-    b.addEventListener('click', () => {
-      $('#fsBody').dataset.tab = b.dataset.tab
-      for (const x of document.querySelectorAll('#fsTabs button')) x.classList.toggle('active', x === b)
-    })
-  }
+  $('#fsSharesBtn')?.addEventListener('click', () => { sharesOpen = !sharesOpen; renderAll() })
+  for (const b of document.querySelectorAll('#fsTabs button')) b.addEventListener('click', () => switchTab(b.dataset.tab))
+  for (const w of ['local', 'remote']) paneBox(w).addEventListener('mousedown', () => { focusPane = w })
 
   const pickHandler = e => {
     const files = [...e.target.files]
     e.target.value = ''
     const picked = files.map(f => ({ rel: (f.webkitRelativePath || f.name).split('/').filter(Boolean), file: f })).filter(p => pathOk(p.rel))
-    if (!picked.length) return
-    const top = new Set(picked.map(p => p.rel[0]))
-    uploadTo({ picked, desc: top.size === 1 ? `「${[...top][0]}」` : `${picked.length} 个文件` })
+    if (picked.length) uploadTo({ picked, desc: pickedDesc(picked) })
   }
   $('#fsPickFiles').addEventListener('change', pickHandler)
+  $('#fsPickDir').addEventListener('change', pickHandler)
   $('#fsShareFiles').addEventListener('change', e => {
     const files = [...e.target.files]
     e.target.value = ''
     addFileShare(files)
   })
-  $('#fsPickDir').addEventListener('change', pickHandler)
+
+  // ---------- 拖放：系统文件拖入、两栏互拖、拖到子文件夹上 ----------
+  function setupDrop (which) {
+    const box = paneBox(which)
+    let depth = 0
+    const accepts = ev => { const t = [...(ev.dataTransfer?.types || [])]; return t.includes('Files') || t.includes('application/x-ld-fs') }
+    const clearRow = () => box.querySelectorAll('.fs-row.drop-into').forEach(r => r.classList.remove('drop-into'))
+    box.addEventListener('dragenter', ev => { if (!accepts(ev)) return; ev.preventDefault(); depth++; box.classList.add('drop') })
+    box.addEventListener('dragover', ev => {
+      if (!accepts(ev)) return
+      ev.preventDefault()
+      ev.dataTransfer.dropEffect = 'copy'
+      const row = ev.target.closest?.('.fs-row[data-kind="dir"]')
+      if (!row?.classList.contains('drop-into')) { clearRow(); row?.classList.add('drop-into') }
+    })
+    box.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) { box.classList.remove('drop'); clearRow() } })
+    box.addEventListener('drop', async ev => {
+      if (!accepts(ev)) return
+      ev.preventDefault()
+      ev.stopPropagation()
+      depth = 0
+      box.classList.remove('drop')
+      const sub = ev.target.closest?.('.fs-row[data-kind="dir"]')?.dataset.name || null
+      clearRow()
+      const from = ev.dataTransfer.getData('application/x-ld-fs')
+      if (from) {
+        if (from === which) return // 同一栏内拖动不处理
+        if (which === 'local') {
+          if (!panes.local.src) { toast('请先选择本机文件夹'); return }
+          downloadItems(selected('remote'), sub)
+        } else {
+          const l = panes.local
+          const it = selected('local')
+          if (l.src && it.length) uploadTo({ src: l.src, srcPath: [...l.path], items: it, desc: describe(it) }, sub)
+        }
+        return
+      }
+      let picked
+      try { picked = await collectDrop(ev.dataTransfer) } catch (e) { toast('读取拖入的文件失败：' + fsErr(e)); return }
+      if (!picked.length) return
+      if (which === 'remote') uploadTo({ picked, desc: pickedDesc(picked) }, sub)
+      else if (panes.local.src) copyToLocal(picked, pickedDesc(picked), sub)
+      else toast('请先选择本机文件夹')
+    })
+  }
+  setupDrop('local')
+  setupDrop('remote')
+
+  // ---------- 快捷键：Ctrl+A 全选、Backspace 上一级、Enter 打开、Esc 取消选择 ----------
+  document.addEventListener('keydown', ev => {
+    if ($('#fsView').classList.contains('hidden') || !$('#viewer').classList.contains('hidden')) return
+    if (document.querySelector('#fsView .fs-modal')) return
+    const tag = ev.target?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+    const p = panes[focusPane]
+    if (!p.src) { if (ev.key === 'Escape') close(); return }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'a') {
+      ev.preventDefault()
+      viewEntries(focusPane).forEach(e => p.sel.add(e.name))
+      paintSel(focusPane)
+    } else if (ev.key === 'Backspace') {
+      ev.preventDefault()
+      goUp(focusPane)
+    } else if (ev.key === 'Enter') {
+      const s = selected(focusPane)
+      if (s.length === 1) { ev.preventDefault(); openEntry(focusPane, s[0]) }
+    } else if (ev.key === 'Escape') {
+      if (p.sel.size) { p.sel.clear(); paintSel(focusPane) } else close()
+    }
+  })
 
   // 有新的共享出现时提示；当前访问的共享消失时清空右栏
   const seenShares = new Set()
@@ -1175,7 +1809,25 @@ export function setupFolders (ctx) {
     if (shares.size || tasks.some(t => t.status === 'active' || t.status === 'queued')) { e.preventDefault(); e.returnValue = '' }
   })
 
-  room.getSelf().then(() => { if (!shares.size) sharesState.set([]).catch(() => {}) }).catch(() => {})
+  // ---------- 启动：恢复默认本机文件夹与上次的共享（已有持久授权时无需确认） ----------
+  ;(async () => {
+    await room.getSelf().catch(() => {})
+    const r = await kvGet('recentLocal')
+    recent = Array.isArray(r) ? r.filter(x => x && x.handle && x.handle.kind === 'directory') : []
+    const saved = await kvGet('savedShares')
+    pendingShares = Array.isArray(saved) ? saved.filter(s => s && s.handle && s.handle.kind === 'directory' && typeof s.id === 'string') : []
+    if (fsOk()) {
+      const def = recent.find(x => x.isDefault)
+      if (def && await ensurePerm(def.handle, 'readwrite', false)) {
+        panes.local.src = localSource(def.handle)
+        navigate('local', [])
+      }
+      for (const p of [...pendingShares]) await restoreShare(p, false)
+    }
+    if (!shares.size) sharesState.set([]).catch(() => {})
+    renderAll()
+  })()
+
   renderAll()
   return { open, close }
 }

@@ -501,3 +501,95 @@ button { font: inherit; color: inherit; }
 .fs-task.error .fs-task-info { color: var(--err); }
 .fs-task.cancelled { opacity: .6; }
 .fs-view:not(.hidden) ~ .toast { bottom: auto; top: calc(64px + env(safe-area-inset-top)); }
+
+/* ===== 文件夹互访 v2：三栏布局、表格列表、拖放、任务栏 ===== */
+.peer.folders { cursor: pointer; border: 1px solid var(--line); }
+.peer.folders.has { color: var(--primary); border-color: var(--primary); background: var(--primary-soft); }
+.fs-head { gap: 10px; }
+.fs-head-tip { flex: 1; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-body { grid-template-columns: minmax(0, 1fr) 96px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "local mid remote"; position: relative; }
+.fs-mid { grid-area: mid; display: flex; flex-direction: column; justify-content: center; gap: 10px; }
+.fs-mid .btn { height: 40px; font-weight: 600; }
+.fs-mid .btn:disabled { opacity: .4; cursor: not-allowed; }
+/* 电脑端：「我共享的」是顶栏下拉面板 */
+.fs-shares {
+  display: none; position: absolute; top: 4px; right: 10px; z-index: 6; width: min(560px, 92%);
+  max-height: 72%; overflow: auto; box-shadow: 0 12px 40px rgba(0, 0, 0, .18);
+}
+.fs-view.shares-open .fs-shares { display: flex; }
+.fs-pane-head { flex-wrap: nowrap; min-width: 0; }
+.fs-pane-head > b { flex: none; }
+.fs-chips { flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: thin; }
+.fs-chip { flex: none; border: 1px solid var(--line); background: var(--bg); border-radius: 999px; padding: 3px 12px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.fs-chip.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.fs-recent { width: auto; max-width: 180px; height: 30px; padding: 2px 6px; font-size: 13px; }
+.fs-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.fs-addr { flex: 1; min-width: 140px; height: 30px; font-size: 13px; font-family: ui-monospace, Consolas, monospace; }
+.fs-addr:focus { border-color: var(--primary); }
+.fs-filter { width: 120px; height: 30px; font-size: 13px; }
+.btn.fs-icon { width: 30px; padding: 0; display: inline-grid; place-items: center; }
+.fs-table { flex: 1; min-height: 140px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.fs-table .fs-row {
+  display: grid; grid-template-columns: 18px 22px minmax(0, 1fr) 76px 104px 64px;
+  align-items: center; gap: 8px; padding: 6px 10px; min-height: 36px;
+}
+.fs-table .fs-row-head { padding-top: 4px; padding-bottom: 4px; min-height: 30px; }
+.fs-col { border: 0; background: none; padding: 0; text-align: left; color: var(--muted); font-size: 12px; cursor: pointer; }
+.fs-col:hover { color: var(--primary); }
+.fs-size, .fs-time { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+.fs-acts { display: flex; gap: 2px; justify-content: flex-end; opacity: 0; transition: opacity .12s; }
+.fs-row:hover .fs-acts, .fs-row.sel .fs-acts { opacity: 1; }
+.fs-acts .btn.fs-icon { width: 26px; height: 24px; font-size: 12px; }
+.fs-row.drop-into { outline: 2px dashed var(--primary); outline-offset: -2px; background: var(--primary-soft); }
+.fs-pane.drop { outline: 2px dashed var(--primary); outline-offset: -4px; background: #f5f8ff; }
+.fs-status { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fs-actions.center { justify-content: center; }
+.fs-pending { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #fff8e6; border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.fs-share.pending { opacity: .75; }
+/* 任务栏：平时收起为一行 */
+.fs-tasks { max-height: none; padding: 0 12px 6px; gap: 4px; }
+.fs-tasks.open { max-height: 42vh; }
+.fs-tasks-head { cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 8px 0 4px; }
+.fs-tasks-head b { flex: none; font-size: 13px; }
+.fs-tasks-sum { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fs-tasks-toggle { flex: none; font-size: 12px; color: var(--primary); }
+.fs-tasks-bar.err > div { background: var(--err); }
+.fs-task-tools { display: flex; justify-content: flex-end; }
+.fs-task-list { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+/* 重名对话框 */
+.fs-modal { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, .35); display: grid; place-items: center; padding: 16px; }
+.fs-modal-box { background: #fff; border-radius: 14px; padding: 18px; width: min(440px, 100%); display: flex; flex-direction: column; gap: 10px; box-shadow: 0 20px 60px rgba(0, 0, 0, .25); }
+.fs-modal-name { font-weight: 600; word-break: break-all; background: var(--bg); border-radius: 8px; padding: 6px 10px; }
+.fs-modal-sub { font-size: 12px; color: var(--muted); word-break: break-all; }
+.fs-modal-all { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.fs-mbar { display: flex; gap: 6px; }
+.fs-mbar .btn { flex: 1; height: 40px; }
+.fs-mbar .btn:disabled { opacity: .45; }
+/* 手机：标签页切换，隐藏中间按钮与顶栏提示 */
+@media (max-width: 760px) {
+  .fs-head-tip, .fs-shares-btn, .fs-mid { display: none !important; }
+  .fs-view.shares-open .fs-shares { display: none; }
+  .fs-body[data-tab="shares"] #fsShares { position: static; width: auto; max-height: none; box-shadow: none; display: flex; }
+  .fs-tabs button.hidden { display: none; }
+  .fs-table .fs-row { grid-template-columns: 22px 24px minmax(0, 1fr) auto; min-height: 50px; padding: 8px 10px; }
+  .fs-table .fs-time, .fs-table .fs-acts { display: none; }
+  .fs-table .fs-row input { width: 18px; height: 18px; }
+  .fs-filter { width: 90px; }
+  .fs-pane-head { flex-wrap: wrap; }
+}
+.fs-body > .fs-shares { grid-area: auto; }
+/* 工具栏保持一行：地址栏自动收缩 */
+@media (min-width: 761px) {
+  .fs-toolbar { flex-wrap: nowrap; }
+  .fs-addr { min-width: 80px; }
+  .fs-filter { width: 100px; flex: none; }
+  .fs-tasks.open { max-height: 30vh; }
+}
+@media (max-width: 760px) {
+  .fs-toolbar { flex-wrap: nowrap; gap: 5px; }
+  .fs-addr { min-width: 70px; }
+  .fs-filter { width: 72px; flex: none; padding: 4px 6px; }
+  .fs-mode-tag { flex: none; font-size: 11px; padding: 1px 6px; }
+  /* 文件夹面板中提示条放在底部操作栏上方，不挡标签页 */
+  .fs-view:not(.hidden) ~ .toast { top: auto; bottom: calc(96px + env(safe-area-inset-bottom)); }
+}
