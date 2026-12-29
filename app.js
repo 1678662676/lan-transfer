@@ -4,6 +4,7 @@
 import { $, encoder, jsonBytes, isArr, num, randomStr, newId, el, formatSize, formatTime, formatDuration, safeFileName, safeMime, withTimeout, toast, copyText, saveBlob, errText, readStore, writeStore, KIND_ICON, PREVIEWABLE, TEXT_EXT, kindOf, drawThumb, makeImageMeta, makeVideoMeta, makeMeta } from './js/util.js'
 import { setupCall } from './js/call.js'
 import { setupDiag } from './js/diag.js'
+import { setupInstall, takeSharedItems, setupNetBanner } from './js/mobile.js'
 import { setupFolders } from './js/folders.js'
 
 // 依赖优先使用仓库内 vendor/ 的固定版本，失败时再依次尝试多个 CDN
@@ -60,11 +61,14 @@ function parseRoomCode () {
   return m ? m[1].toUpperCase() : null
 }
 
+// 地址里没有房间号（从主屏幕图标、系统分享菜单打开）时回到上次的房间
 let roomCode = parseRoomCode()
 if (!roomCode) {
-  roomCode = randomStr(6, ROOM_CHARS)
+  const last = String(readStore('ld.lastRoom') || '')
+  roomCode = /^[A-Z0-9]{4,32}$/.test(last) ? last : randomStr(6, ROOM_CHARS)
   history.replaceState(history.state, '', '#r=' + roomCode)
 }
+writeStore('ld.lastRoom', roomCode)
 
 function gotoRoom (code) {
   location.hash = 'r=' + code
@@ -1186,12 +1190,12 @@ function autosize () {
 }
 clipInput.addEventListener('input', autosize)
 
-function sendClip () {
-  const text = clipInput.value
-  if (!text.trim()) return
+// 发送一条文字记录；返回是否已发送
+function postClip (text) {
+  if (!text.trim()) return false
   if (text.length > MAX_CLIP_CHARS) {
     toast(`单条最多 ${MAX_CLIP_CHARS} 字，长文本请存成文件发送`)
-    return
+    return false
   }
   const item = { id: newId(), text, from: myName, uid: selfId || '', time: Date.now() }
   clipsState.set(prev => {
@@ -1200,6 +1204,11 @@ function sendClip () {
     while (next.length > MAX_CLIPS || (next.length > 1 && jsonBytes(next) > CLIPS_MAX_BYTES)) next.shift()
     return next
   }).catch(e => toast('发送失败：' + errText(e)))
+  return true
+}
+
+function sendClip () {
+  if (!postClip(clipInput.value)) return
   clipInput.value = ''
   autosize()
   if (!isMobile) clipInput.focus()
@@ -1325,7 +1334,11 @@ fsApi = setupFolders({
 renderPeers()
 renderFeed()
 
-room.getSelf().then(self => {
+// ===== 手机端：安装引导、断线提示 =====
+setupInstall({ $, toast })
+setupNetBanner({ room, $, nameOf, pausedCount: () => [...inflight.values()].filter(e => e.paused).length })
+
+room.getSelf().then(async self => {
   selfId = self.userId
   profileState.set({ name: myName, device: deviceType })
   publishFiles()
@@ -1333,6 +1346,17 @@ room.getSelf().then(self => {
   setBootStep('等待其他设备加入…')
   renderPeers()
   renderFeed()
+  // 从系统分享菜单进入：导入分享的文件和文字
+  try {
+    const shared = await takeSharedItems()
+    if (shared) {
+      if (shared.files.length) await addFiles(shared.files)
+      if (shared.text) postClip(shared.text)
+      if (shared.files.length || shared.text) toast(`已发送分享的${shared.files.length ? ` ${shared.files.length} 个文件` : ''}${shared.text ? ' 文字' : ''}到房间 ${roomCode}`)
+    }
+  } catch (e) {
+    console.warn('[share]', e)
+  }
   window.__appReady = true
 }).catch(e => {
   setStatus('error', '初始化失败')

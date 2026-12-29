@@ -1,5 +1,6 @@
-// Service Worker：只负责「边下边播」
+// Service Worker：负责「边下边播」和「系统分享菜单接收文件」
 // 视频/音频元素请求 __stream__/<id> 时，按 Range 头向页面要对应分段，页面再通过 WebRTC 向文件所有者获取
+// 系统分享（manifest share_target）POST 到 share-target：文件暂存到 Cache，再跳回页面导入
 // 不缓存任何站点文件，避免页面更新后仍使用旧版本
 
 const STREAM_PREFIX = new URL('./__stream__/', self.registration.scope).pathname
@@ -20,11 +21,41 @@ self.addEventListener('message', e => {
   }
 })
 
+const SHARE_PATH = new URL('./share-target', self.registration.scope).pathname
+const SHARE_CACHE = 'ld-share'
+
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url)
-  if (url.origin !== self.location.origin || !url.pathname.startsWith(STREAM_PREFIX)) return
+  if (url.origin !== self.location.origin) return
+  if (e.request.method === 'POST' && url.pathname === SHARE_PATH) {
+    e.respondWith(handleShare(e.request))
+    return
+  }
+  if (!url.pathname.startsWith(STREAM_PREFIX)) return
   e.respondWith(handleStream(url.pathname.slice(STREAM_PREFIX.length), e.request))
 })
+
+// 系统分享：把分享进来的文件和文字放进 Cache，页面打开后读取并发送到房间
+async function handleShare (request) {
+  const back = new URL('./?share=1', self.registration.scope).href
+  try {
+    const form = await request.formData()
+    await caches.delete(SHARE_CACHE)
+    const cache = await caches.open(SHARE_CACHE)
+    let i = 0
+    for (const f of form.getAll('files')) {
+      if (!(f instanceof File) || !f.size) continue
+      await cache.put(new Request(`./__share__/${i++}`), new Response(f, {
+        headers: { 'Content-Type': f.type || 'application/octet-stream', 'X-Name': encodeURIComponent(f.name || 'file') }
+      }))
+    }
+    const text = ['title', 'text', 'url'].map(k => form.get(k)).filter(v => typeof v === 'string' && v.trim()).join('\n')
+    if (text) await cache.put(new Request('./__share__/text'), new Response(text))
+  } catch (err) {
+    // 读取失败时仍然回到页面，避免停在空白页
+  }
+  return Response.redirect(back, 303)
+}
 
 function parseRange (header, size) {
   const m = /^bytes=(\d*)-(\d*)$/.exec(header || '')
