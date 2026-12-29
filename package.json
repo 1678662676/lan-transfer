@@ -1,0 +1,10 @@
+{
+  "name": "lan-transfer",
+  "private": true,
+  "type": "module",
+  "description": "浏览器点对点互传文字和文件（纯静态网页，无需构建）",
+  "scripts": {
+    "check": "node tests/check.mjs",
+    "test": "node tests/check.mjs && node tests/run.mjs"
+  }
+}
