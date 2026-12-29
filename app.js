@@ -23,7 +23,10 @@ const QR_URLS = [
 // ===== 配置 =====
 // 公共中继是全局共享命名空间，appId 需全局唯一
 const APP_ID = '1678662676/lan-transfer'
-const MAX_FILE_BYTES = 1024 * 1024 * 1024 // 单文件上限 1 GiB（接收端在内存中重组）
+const MAX_FILE_BYTES = 20 * 1024 * 1024 * 1024 // 单文件上限 20 GiB（分段传输，存到本机文件夹时不占内存）
+const MEMORY_WARN_BYTES = 1024 * 1024 * 1024 // 超过 1 GiB 且未设置默认下载文件夹时提示
+const DL_CONCURRENCY = 4 // 下载时同时在途的分段数
+const DL_RETRIES = 5 // 单个分段连续失败的重试次数
 const MAX_CLIPS = 50 // 文字记录最多保留条数
 const MAX_CLIP_CHARS = 10000 // 单条文字最大字符数
 const CLIPS_MAX_BYTES = 60000 // 共享文字记录 JSON 体积上限（库限制 64 KiB）
@@ -158,7 +161,7 @@ const room = joinRoom({
   appId: APP_ID,
   password: 'ld:' + roomCode, // 用房间号加密信令，不知道房间号的人无法加入
   identity: 'none', // 每个标签页都是独立设备，刷新即新身份
-  maxReceiveBytes: MAX_FILE_BYTES + 1024 * 1024,
+  maxReceiveBytes: 64 * 1024 * 1024, // 文件按 1 MB 分段传输，接收缓冲不需要很大
   rtcConfig: { iceServers: ICE_SERVERS }
 }, roomCode)
 
@@ -177,6 +180,7 @@ const thumbReq = room.makeAction('thumb', { kind: 'request' })
 const rangeReq = room.makeAction('range', { kind: 'request' }) // 按分段取文件，用于边下边播
 
 let selfId = null
+let fsApi = null // 文件夹互访模块，提供默认下载文件夹
 const myFiles = new Map() // fileId -> { file, time, kind, w, h, dur, thumb }
 const thumbUrls = new Map() // fileId -> 缩略图 objectURL（含自己的）
 const thumbState = new Map() // fileId -> 'queued' | 'failed'
@@ -215,7 +219,8 @@ function cleanFile (f) {
     w: num(f.w),
     h: num(f.h),
     dur: num(f.dur),
-    thumb: f.thumb === true
+    thumb: f.thumb === true,
+    b: typeof f.b === 'string' && ID_RE.test(f.b) ? f.b : ''
   }
 }
 
@@ -253,9 +258,9 @@ room.onUserJoin(({ userId }) => {
 })
 
 room.onUserLeave(({ userId }) => {
-  // 对方离开后，从对方那里的下载全部失败
+  // 对方离开后，从对方那里的下载暂停，重新连上后继续
   for (const [fileId, e] of inflight) {
-    if (e.ownerId === userId) finishFetch(fileId, new Error('对方已离开'))
+    if (e.ownerId === userId) pauseFetch(fileId)
   }
   if (Object.keys(room.getUsers()).length === 0) setStatus('', '等待其他设备')
   renderPeers()
@@ -306,7 +311,7 @@ profileState.onChange(() => { renderPeers(); renderFeed() })
 function myFileList () {
   return [...myFiles].map(([id, e]) => ({
     id, name: e.file.name, size: e.file.size, type: e.file.type, time: e.time,
-    w: e.w || 0, h: e.h || 0, dur: e.dur || 0, thumb: !!e.thumb
+    w: e.w || 0, h: e.h || 0, dur: e.dur || 0, thumb: !!e.thumb, ...(e.b ? { b: e.b } : {})
   }))
 }
 
@@ -318,6 +323,8 @@ async function addFiles (fileList) {
   const files = [...fileList]
   if (!files.length) return
   if (files.length > 3) toast(`正在处理 ${files.length} 个文件…`)
+  // 同一批发送的多张图片/视频在消息流里合并为一张相册卡片
+  const batch = files.filter(f => ['image', 'video'].includes(kindOf(f.name, f.type))).length > 1 ? newId() : ''
   for (const file of files) {
     if (file.size > MAX_FILE_BYTES) {
       toast(`${file.name} 超过 ${formatSize(MAX_FILE_BYTES)}，已跳过`)
@@ -325,7 +332,7 @@ async function addFiles (fileList) {
     }
     const id = newId()
     const kind = kindOf(file.name, file.type)
-    const entry = { file, time: Date.now(), kind, w: 0, h: 0, dur: 0, thumb: null }
+    const entry = { file, time: Date.now(), kind, w: 0, h: 0, dur: 0, thumb: null, b: (kind === 'image' || kind === 'video') ? batch : '' }
     try {
       Object.assign(entry, await withTimeout(makeMeta(file, kind), kind === 'video' ? 5000 : 10000))
     } catch (e) {
@@ -407,16 +414,32 @@ const chunkCache = new Map() // 'fileId:idx' -> Uint8Array，Map 顺序即 LRU �
 let chunkCacheBytes = 0
 const chunkInflight = new Map() // 'fileId:idx' -> Promise<Uint8Array>
 
-// 提供方：按请求返回文件的一个分段
-rangeReq.onRequest(async d => {
+// 提供方：按请求返回文件的一个分段，并按对方记录发送进度
+const upSeen = new Map() // 'fileId|peerId' -> { set, timer }
+rangeReq.onRequest(async (d, ctx) => {
   const e = myFiles.get(d?.fileId)
   if (!e) throw new Error('文件已移除')
   const idx = Number(d.idx)
   const start = idx * CHUNK_BYTES
-  if (!Number.isInteger(idx) || idx < 0 || start >= e.file.size) throw new Error('分段越界')
+  if (!Number.isInteger(idx) || idx < 0 || (start >= e.file.size && !(idx === 0 && e.file.size === 0))) throw new Error('分段越界')
   const end = Math.min(e.file.size, start + CHUNK_BYTES)
-  return new Uint8Array(await e.file.slice(start, end).arrayBuffer())
+  const buf = new Uint8Array(await e.file.slice(start, end).arrayBuffer())
+  trackUpload(d.fileId, ctx?.peerId || '?', idx, Math.max(1, Math.ceil(e.file.size / CHUNK_BYTES)))
+  return buf
 })
+
+function trackUpload (fileId, peerId, idx, total) {
+  const k = fileId + '|' + peerId
+  let s = upSeen.get(k)
+  if (!s) upSeen.set(k, (s = { set: new Set(), timer: 0 }))
+  s.set.add(idx)
+  clearTimeout(s.timer)
+  const done = s.set.size >= total
+  setUp(fileId, peerId, done ? null : s.set.size / total)
+  // 完成或 15 秒没有新请求（预览只取部分分段）时清除进度
+  s.timer = setTimeout(() => { upSeen.delete(k); setUp(fileId, peerId, null) }, done ? 0 : 15000)
+  if (done) upSeen.delete(k)
+}
 
 function chunkPut (key, data) {
   chunkCache.set(key, data)
@@ -555,62 +578,126 @@ function getBlob (item) {
   return fetchFile(item.ownerId, item.f)
 }
 
-function fetchFile (ownerId, f) {
-  const cached = blobCache.get(f.id)
-  if (cached) return Promise.resolve(cached)
-  const existing = inflight.get(f.id)
-  if (existing) return existing.promise
-  const peerId = peerOf(ownerId)
-  if (!peerId) return Promise.reject(new Error('对方已离线'))
-
-  let resolve, reject
-  const promise = new Promise((a, b) => { resolve = a; reject = b })
-  const entry = { ownerId, resolve, reject, promise, started: false, name: f.name, type: f.type }
-  entry.timer = setTimeout(() => {
-    if (!entry.started) finishFetch(f.id, new Error('对方无响应'))
-  }, REQ_TIMEOUT_MS)
-  inflight.set(f.id, entry)
-  setDown(f.id, { pct: 0, status: 'active' })
-
-  fileCtl.send({ op: 'req', fileId: f.id }, { target: peerId })
-    .catch(e => finishFetch(f.id, new Error(errText(e))))
-  return promise
-}
-
-function finishFetch (fileId, err, blob) {
-  const e = inflight.get(fileId)
-  if (!e) return
-  clearTimeout(e.timer)
-  inflight.delete(fileId)
-  if (err) {
-    setDown(fileId, { status: 'error', msg: err.message })
-    e.reject(err)
-  } else {
-    cachePut(fileId, blob)
-    setDown(fileId, { pct: 1, status: 'done' })
-    e.resolve(blob)
+// 分段下载：按 1 MB 分段向上传方请求，同时 DL_CONCURRENCY 个分段在途
+// 对方断开时任务暂停，同一设备重新连上后从未完成的分段继续（断点续传）
+// sink 决定数据去向：内存（预览 / 浏览器下载）或本机默认文件夹（边收边写，不占内存）
+function memorySink (type) {
+  const parts = []
+  return {
+    writeChunk: async (pos, data) => { parts[pos / CHUNK_BYTES] = data },
+    close: async () => new Blob(parts, { type: safeMime(type) || 'application/octet-stream' }),
+    abort: async () => {}
   }
 }
 
-// onReceive 必须在 onMessage 之前注册：只接收自己请求过的文件
-fileData.onReceive(({ byteLength, metadata, userId }) => {
-  const e = inflight.get(metadata?.fileId)
-  return !!e && e.ownerId === userId && byteLength <= MAX_FILE_BYTES
-})
+function fetchFile (ownerId, f, sinkFactory = null) {
+  const cached = !sinkFactory && blobCache.get(f.id)
+  if (cached) return Promise.resolve(cached)
+  const existing = inflight.get(f.id)
+  if (existing) {
+    if (existing.paused) resumeFetch(f.id)
+    return existing.promise
+  }
+  if (!peerOf(ownerId)) return Promise.reject(new Error('对方已离线'))
 
-fileData.onReceiveProgress((pct, { metadata }) => {
-  const e = inflight.get(metadata?.fileId)
-  if (!e) return
-  e.started = true
-  setDown(metadata.fileId, { pct: clampPct(pct) })
-})
+  let resolve, reject
+  const promise = new Promise((a, b) => { resolve = a; reject = b })
+  const total = Math.max(1, Math.ceil(f.size / CHUNK_BYTES))
+  const entry = {
+    ownerId, f, resolve, reject, promise, total, done: new Set(), next: 0, active: 0, paused: false,
+    toMemory: !sinkFactory, sinkP: Promise.resolve(sinkFactory ? sinkFactory() : memorySink(f.type)), retries: 0
+  }
+  inflight.set(f.id, entry)
+  setDown(f.id, { pct: 0, status: 'active' })
+  entry.sinkP.then(() => pumpFetch(f.id), err => finishFetch(f.id, err))
+  return promise
+}
 
-fileData.onMessage((bytes, { userId, metadata }) => {
-  const fileId = metadata?.fileId
+function pumpFetch (fileId) {
   const e = inflight.get(fileId)
-  if (!e || e.ownerId !== userId) return
-  finishFetch(fileId, null, new Blob([bytes], { type: safeMime(e.type) || 'application/octet-stream' }))
+  if (!e || e.paused) return
+  while (e.active < DL_CONCURRENCY) {
+    while (e.next < e.total && e.done.has(e.next)) e.next++
+    if (e.next >= e.total) break
+    const idx = e.next++
+    e.active++
+    loadChunk(e, idx).then(() => {
+      e.active--
+      e.retries = 0
+      e.done.add(idx)
+      setDown(fileId, { pct: e.done.size / e.total })
+      if (e.done.size === e.total) finishFetch(fileId, null)
+      else pumpFetch(fileId)
+    }, err => {
+      e.active--
+      e.next = Math.min(e.next, idx) // 失败的分段稍后重试
+      if (!peerOf(e.ownerId) || err?.kind === 'disconnected') { pauseFetch(fileId); return }
+      if (err?.message === '文件已移除' || ++e.retries > DL_RETRIES) { finishFetch(fileId, err); return }
+      setTimeout(() => pumpFetch(fileId), 800 * e.retries)
+    })
+  }
+}
+
+async function loadChunk (e, idx) {
+  const peerId = peerOf(e.ownerId)
+  if (!peerId) { const err = new Error('对方已断开'); err.kind = 'disconnected'; throw err }
+  const key = e.f.id + ':' + idx
+  let data = chunkCache.get(key)
+  if (!data) {
+    data = await rangeReq.request({ fileId: e.f.id, idx }, { target: peerId, timeoutMs: REQ_TIMEOUT_MS })
+    if (!(data instanceof Uint8Array)) throw new Error('分段数据无效')
+  }
+  const expect = Math.min(CHUNK_BYTES, e.f.size - idx * CHUNK_BYTES)
+  if (data.byteLength !== expect && e.f.size > 0) throw new Error('分段长度不一致')
+  await (await e.sinkP).writeChunk(idx * CHUNK_BYTES, data)
+}
+
+function pauseFetch (fileId) {
+  const e = inflight.get(fileId)
+  if (!e || e.paused) return
+  e.paused = true
+  setDown(fileId, { status: 'paused', msg: '对方已断开，重新连上后自动继续' })
+}
+
+function resumeFetch (fileId) {
+  const e = inflight.get(fileId)
+  if (!e || !e.paused) return
+  e.paused = false
+  e.retries = 0
+  e.next = 0
+  setDown(fileId, { status: 'active', msg: '' })
+  pumpFetch(fileId)
+}
+
+// 同一设备重新连上（网络恢复、手机回到前台）时继续暂停的下载
+room.onUserJoin(({ userId }) => {
+  for (const [id, e] of inflight) if (e.paused && e.ownerId === userId) setTimeout(() => resumeFetch(id), 600)
 })
+
+async function finishFetch (fileId, err) {
+  const e = inflight.get(fileId)
+  if (!e) return
+  inflight.delete(fileId)
+  const sink = await e.sinkP.catch(() => null)
+  if (err) {
+    await sink?.abort().catch(() => {})
+    setDown(fileId, { status: 'error', msg: errText(err) })
+    e.reject(err)
+    return
+  }
+  try {
+    const result = await sink.close()
+    if (e.toMemory) cachePut(fileId, result)
+    setDown(fileId, { pct: 1, status: 'done' })
+    e.resolve(result)
+  } catch (closeErr) {
+    setDown(fileId, { status: 'error', msg: errText(closeErr) })
+    e.reject(closeErr)
+  }
+}
+
+// 旧版本使用的整段传输通道：只保留提供方，兼容尚未刷新的旧页面
+fileData.onReceive(() => false)
 
 // 提供方：响应下载请求
 fileCtl.onMessage(async (msg, { peerId, userId }) => {
@@ -650,9 +737,10 @@ const clampPct = p => Math.max(0, Math.min(1, Number(p) || 0))
 function setDown (fileId, patch) {
   const next = { ...(downProg.get(fileId) || {}), ...patch }
   downProg.set(fileId, next)
-  if (next.status !== 'active') {
+  if (next.status === 'done' || next.status === 'error') {
     setTimeout(() => {
-      if (downProg.get(fileId)?.status !== 'active') { downProg.delete(fileId); paintProgress(fileId) }
+      const s = downProg.get(fileId)?.status
+      if (s === 'done' || s === 'error') { downProg.delete(fileId); paintProgress(fileId) }
     }, 4000)
   }
   paintProgress(fileId)
@@ -672,7 +760,8 @@ function progressInfo (fileId) {
   const d = downProg.get(fileId)
   if (d) {
     if (d.status === 'error') return { cls: 'error', pct: 1, text: d.msg || '失败' }
-    if (d.status === 'done') return { cls: 'done', pct: 1, text: '已完成' }
+    if (d.status === 'done') return { cls: 'done', pct: 1, text: d.msg || '已完成' }
+    if (d.status === 'paused') return { cls: 'paused', pct: d.pct || 0, text: `已暂停 ${Math.round((d.pct || 0) * 100)}% · ${d.msg}` }
     return { cls: '', pct: d.pct || 0, text: '接收中 ' + Math.round((d.pct || 0) * 100) + '%' }
   }
   const u = upProg.get(fileId)
@@ -684,7 +773,8 @@ function progressInfo (fileId) {
 }
 
 function paintProgress (fileId) {
-  const c = nodeCache.get('f:' + fileId)
+  // 相册成员的进度显示在相册卡片上
+  const c = nodeCache.get(albumOf.get(fileId)) || nodeCache.get('f:' + fileId)
   if (!c) return
   const box = c.node.querySelector('.prog')
   if (!box) return
@@ -736,20 +826,47 @@ function scrollToBottom () {
   requestAnimationFrame(() => { t.scrollTop = t.scrollHeight })
 }
 
+// 同一设备、同一批次的图片/视频合并为相册（至少 2 个），放在该批第一个文件的位置
+const albumOf = new Map() // fileId -> 相册 key
+function groupItems (items) {
+  const out = []
+  const albums = new Map()
+  for (const it of items) {
+    const b = it.type === 'file' && it.f.b ? it.ownerId + '|' + it.f.b : null
+    if (!b) { out.push(it); continue }
+    let a = albums.get(b)
+    if (!a) {
+      a = { key: 'a:' + b, type: 'album', time: it.time, mine: it.mine, ownerId: it.ownerId, members: [] }
+      albums.set(b, a)
+      out.push(a)
+    }
+    a.members.push(it)
+  }
+  albumOf.clear()
+  return out.map(a => {
+    if (a.type !== 'album') return a
+    if (a.members.length < 2) return a.members[0]
+    for (const m of a.members) albumOf.set(m.f.id, a.key)
+    return a
+  })
+}
+
 function renderFeed (forceScroll = false) {
   const near = isNearBottom()
-  const items = collectItems()
+  const flat = collectItems()
+  const items = groupItems(flat)
   const nodes = []
   const used = new Set()
   for (const it of items) {
     const owner = it.mine ? '我' : (it.type === 'clip' ? it.c.from : nameOf(it.ownerId))
-    const sig = JSON.stringify([it.mine, owner, it.c || it.f])
+    const sig = JSON.stringify([it.mine, owner, it.c || it.f || it.members.map(m => m.f)])
     let c = nodeCache.get(it.key)
     if (!c || c.sig !== sig) {
-      c = { sig, node: it.type === 'clip' ? buildClip(it, owner) : buildFile(it, owner) }
+      c = { sig, node: it.type === 'clip' ? buildClip(it, owner) : it.type === 'album' ? buildAlbum(it, owner) : buildFile(it, owner) }
       nodeCache.set(it.key, c)
     }
     used.add(it.key)
+    if (it.type === 'album') for (const m of it.members) used.add(m.key) // 保留成员缩略图
     nodes.push(c.node)
   }
   for (const k of nodeCache.keys()) if (!used.has(k)) nodeCache.delete(k)
@@ -760,8 +877,8 @@ function renderFeed (forceScroll = false) {
   }
 
   $('#feed').replaceChildren(...nodes)
-  for (const it of items) if (it.type === 'file') paintProgress(it.f.id)
-  gallery = items.filter(i => i.type === 'file' && (i.f.kind === 'image' || i.f.kind === 'video'))
+  for (const it of flat) if (it.type === 'file') paintProgress(it.f.id)
+  gallery = flat.filter(i => i.type === 'file' && (i.f.kind === 'image' || i.f.kind === 'video'))
   $('#emptyState').classList.toggle('hidden', items.length > 0)
 
   if (forceScroll || firstFeed || near) scrollToBottom()
@@ -832,8 +949,66 @@ function buildFile (it, owner) {
   )
 }
 
+// 下载：设置了默认下载文件夹时边收边写入该文件夹（不占内存、不限 1 GB）；否则走浏览器下载
+function buildAlbum (a, owner) {
+  const ms = a.members
+  const shown = ms.slice(0, 9)
+  const grid = el('div', { class: 'album-grid n' + Math.min(shown.length, 9) })
+  shown.forEach((it, i) => {
+    const f = it.f
+    const img = el('img', { 'data-thumb': f.id, alt: '', class: 'hidden', loading: 'lazy' })
+    const url = thumbUrls.get(f.id)
+    if (url) { img.src = url; img.classList.remove('hidden') } else if (!it.mine && f.thumb) wantThumb(it.ownerId, f.id)
+    grid.append(el('div', { class: 'album-cell', title: f.name, onclick: () => openViewer(it) },
+      el('span', { text: KIND_ICON[f.kind] }), img,
+      f.kind === 'video' ? el('span', { class: 'play', text: '▶' }) : null,
+      i === 8 && ms.length > 9 ? el('span', { class: 'more', text: '+' + (ms.length - 9) }) : null))
+  })
+  const size = ms.reduce((s, m) => s + m.f.size, 0)
+  const imgs = ms.filter(m => m.f.kind === 'image').length
+  const desc = [imgs && `${imgs} 张图片`, ms.length - imgs && `${ms.length - imgs} 个视频`].filter(Boolean).join('、')
+  const info = el('div', { class: 'file-info' },
+    el('div', { class: 'file-name', text: desc }),
+    el('div', { class: 'file-sub', text: formatSize(size) }),
+    el('div', { class: 'prog hidden' }, el('div', { class: 'prog-bar' }, el('div')), el('div', { class: 'prog-text' })))
+  const act = a.mine
+    ? el('button', { class: 'link-btn danger', text: '全部移除', onclick: () => { for (const m of ms) removeMyFile(m.f.id) } })
+    : el('button', { class: 'link-btn', text: '全部下载', onclick: () => downloadAlbum(a) })
+  return el('div', { class: 'item' + (a.mine ? ' mine' : '') },
+    el('div', { class: 'item-meta', text: `${owner} · ${formatTime(a.time)}` }),
+    el('div', { class: 'bubble album-card' }, grid, el('div', { class: 'album-foot' }, info, act)))
+}
+
+// 相册依次下载，避免一次占满带宽
+async function downloadAlbum (a) {
+  for (const m of a.members) await downloadItem(m)
+}
+
 async function downloadItem (it) {
   try {
+    const dir = !it.mine && !it.custom && !inflight.has(it.f.id) ? await fsApi?.defaultDir(true) : null
+    if (dir) {
+      let w = null
+      const cached = blobCache.get(it.f.id)
+      if (cached) {
+        // 已预览过、在内存缓存里：直接写入文件夹，不再重新传输
+        w = await fsApi.openDefaultWriter(dir, it.f.name)
+        for (let pos = 0; pos < cached.size; pos += CHUNK_BYTES) {
+          await w.writeChunk(pos, new Uint8Array(await cached.slice(pos, pos + CHUNK_BYTES).arrayBuffer()))
+        }
+        await w.close()
+      } else {
+        await fetchFile(it.ownerId, it.f, async () => (w = await fsApi.openDefaultWriter(dir, it.f.name)))
+      }
+      const msg = `已保存到「${w.dirName}」${w.name !== it.f.name ? `（${w.name}）` : ''}`
+      setDown(it.f.id, { status: 'done', msg })
+      toast(msg)
+      w.refresh()
+      return
+    }
+    if (!it.mine && !it.custom && it.f.size > MEMORY_WARN_BYTES) {
+      toast('文件较大：在「📁 文件夹」里把本机文件夹设为默认下载位置，可直接写入磁盘，更省内存')
+    }
     const blob = await getBlob(it)
     saveBlob(blob, it.f.name)
   } catch (e) {
@@ -1139,7 +1314,7 @@ function openCustomPreview ({ id, name, size, getBlob, readChunk, local }) {
 }
 
 let fsShareCount = 0
-setupFolders({
+fsApi = setupFolders({
   room, $, el, toast, formatSize, formatTime, nameOf, peerOf, newId, saveBlob, errText, isMobile,
   openPreview: openCustomPreview,
   canPreview: name => PREVIEWABLE.has(kindOf(name, '')),

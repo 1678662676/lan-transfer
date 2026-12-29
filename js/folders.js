@@ -1855,6 +1855,18 @@ export function setupFolders (ctx) {
     renderAll()
   })()
 
+  // 供聊天区使用：默认下载文件夹（需在用户点击中调用，以便必要时请求授权）
+  async function defaultDir (ask = true) {
+    if (!fsOk()) return null
+    const r = recent.find(x => x.isDefault)
+    if (!r) return null
+    return (await ensurePerm(r.handle, 'readwrite', ask)) ? r.handle : null
+  }
+  async function openDefaultWriter (handle, name) {
+    const w = await openLocalWriter(handle, name)
+    return { ...w, dirName: handle.name, refresh: () => { if (panes.local.src?.handle === handle) loadPane('local') } }
+  }
+
   renderAll()
-  return { open, close }
+  return { open, close, defaultDir, openDefaultWriter }
 }
