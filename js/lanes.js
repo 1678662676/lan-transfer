@@ -53,7 +53,7 @@ function laneError (msg) {
 
 const isId = v => typeof v === 'string' && /^[a-z0-9]{6,32}$/.test(v)
 
-// readChunk(fileId, idx, peerId) -> Promise<Uint8Array>：提供方读取本机文件的一个分段
+// readChunk(fileId, idx, peerId, token) -> Promise<Uint8Array>：提供方读取本机文件的一个分段
 export function setupLanes ({ room, iceServers, readChunk }) {
   const signal = room.makeAction('lane')
   const pools = new Map() // peerId -> { lanes: Set, opening, unsupportedAt, idleTimer }
@@ -183,7 +183,8 @@ export function setupLanes ({ room, iceServers, readChunk }) {
   }
 
   // 通过最空闲的一条额外连接取一个分段；没有可用连接时返回 null（调用方回退到原通道）
-  function request (peerId, fileId, idx, expect) {
+  // token：本次下载的标识，发送方据此判断这次下载是否已被停止
+  function request (peerId, fileId, idx, expect, token = '') {
     const p = pools.get(peerId)
     if (!p || !p.lanes.size || !(expect > 0)) return null
     let best = null
@@ -196,7 +197,7 @@ export function setupLanes ({ room, iceServers, readChunk }) {
       r.timer = setTimeout(() => { best.pend.delete(x); reject(laneError('分段接收超时')) }, REQ_TIMEOUT_MS)
       best.pend.set(x, r)
       try {
-        best.ch.send(JSON.stringify({ t: 'get', x, f: fileId, i: idx }))
+        best.ch.send(JSON.stringify({ t: 'get', x, f: fileId, i: idx, j: token }))
       } catch {
         best.pend.delete(x)
         clearTimeout(r.timer)
@@ -255,7 +256,7 @@ export function setupLanes ({ room, iceServers, readChunk }) {
       while (queue.length && ch.readyState === 'open') {
         const m = queue.shift()
         try {
-          const data = await readChunk(m.f, m.i, peerId)
+          const data = await readChunk(m.f, m.i, peerId, typeof m.j === 'string' ? m.j : '')
           const fb = frameBytes(pc)
           for (let off = 0; off < data.byteLength; off += fb) {
             await drain(ch)

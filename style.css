@@ -169,8 +169,45 @@ button { font: inherit; color: inherit; }
 .prog-text { font-size: 11px; color: var(--muted); }
 .prog-row { display: flex; align-items: center; gap: 8px; }
 .prog-row .prog-text { flex: 1; min-width: 0; }
-.prog-cancel { font-size: 12px; padding: 2px 6px; color: var(--err); flex: none; }
+.prog-acts { display: flex; gap: 2px; flex: none; }
+.prog-act { font-size: 12px; padding: 2px 6px; }
+.prog-act.danger, .xfer-act.danger { color: var(--err); }
 .prog.error .prog-text { color: var(--err); }
+.dl-mark { color: var(--ok); }
+
+/* ===== 多选 ===== */
+.peer.select-chip, .peer.xfer-chip { cursor: pointer; border: 1px solid var(--line); }
+.peer.xfer-chip { color: var(--primary); border-color: var(--primary); background: var(--primary-soft); }
+.peer.xfer-chip.warn { color: #a15c00; border-color: var(--warn); background: #fff3dc; }
+body.selecting .composer { display: none; }
+body.selecting #feed .file-item { cursor: pointer; }
+body.selecting #feed .file-item .bubble { position: relative; }
+body.selecting #feed .file-item .bubble::after {
+  content: ''; position: absolute; top: 6px; right: 6px; width: 20px; height: 20px; border-radius: 50%;
+  border: 2px solid #fff; background: rgba(0, 0, 0, .25); box-shadow: 0 0 0 1px rgba(0, 0, 0, .2);
+}
+body.selecting #feed .file-item.selected .bubble { outline: 2px solid var(--primary); outline-offset: 1px; }
+body.selecting #feed .file-item.selected .bubble::after {
+  content: '✓'; color: #fff; font-size: 13px; line-height: 20px; text-align: center; font-weight: 700; background: var(--primary);
+}
+body.selecting #feed .file-item button { pointer-events: none; }
+.select-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 8px 10px; padding-bottom: max(8px, env(safe-area-inset-bottom));
+  background: var(--card); border-top: 1px solid var(--line);
+}
+.select-count { flex: 1; font-size: 14px; font-weight: 600; min-width: 70px; }
+.select-bar .btn:disabled { opacity: .45; cursor: default; }
+
+/* ===== 传输列表 ===== */
+.xfer-body { gap: 4px; }
+.xfer-sec-title { font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
+.xfer-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.xfer-icon { flex: none; width: 22px; text-align: center; }
+.xfer-main { flex: 1; min-width: 0; }
+.xfer-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xfer-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xfer-acts { display: flex; flex-direction: column; gap: 2px; flex: none; }
 
 /* ===== 输入栏 ===== */
 .composer {

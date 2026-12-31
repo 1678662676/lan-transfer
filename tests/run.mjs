@@ -3,7 +3,7 @@
 // 每个测试最后输出「结果: {JSON}」，任一字段为 false 即判定失败
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
-import { readdirSync, existsSync, rmSync } from 'node:fs'
+import { readdirSync, existsSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { join, extname, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -81,6 +81,9 @@ for (const t of tests) {
 
 browser.kill()
 server.close()
+const lines = summary.map(s => `${s.ok ? '✔' : '✘'} ${s.t}（${s.sec}s）${s.ok ? '' : ' 失败项: ' + s.failed.join(', ')}`)
 console.log('\n===== 测试汇总 =====')
-for (const s of summary) console.log(`${s.ok ? '✔' : '✘'} ${s.t}（${s.sec}s）${s.ok ? '' : ' 失败项: ' + s.failed.join(', ')}`)
+for (const l of lines) console.log(l)
+// 同时写入文件，终端输出不完整时也能查看
+writeFileSync(join(root, '.test-summary.txt'), `${new Date().toISOString()}\n${lines.join('\n')}\n`)
 process.exit(summary.every(s => s.ok) ? 0 : 1)

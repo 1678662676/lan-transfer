@@ -51,6 +51,29 @@
       <textarea id="clipInput" rows="1" placeholder="输入文字，或粘贴、拖入文件"></textarea>
       <button id="sendBtn" class="btn primary">发送</button>
     </footer>
+
+    <!-- 多选模式下替换输入栏 -->
+    <footer id="selectBar" class="select-bar hidden">
+      <span id="selectCount" class="select-count">已选 0 个</span>
+      <button id="selectAllBtn" class="btn small">全选</button>
+      <button id="selectDlBtn" class="btn small primary">下载</button>
+      <button id="selectRmBtn" class="btn small danger">移除</button>
+      <button id="selectDoneBtn" class="btn small">完成</button>
+    </footer>
+  </div>
+
+  <!-- 传输列表：正在下载、正在发送、已结束 -->
+  <div id="xferSheet" class="sheet hidden">
+    <div class="sheet-panel">
+      <div class="sheet-head">
+        <b>⇅ 传输列表</b>
+        <div class="row">
+          <button id="xferClear" class="btn small">清空已结束</button>
+          <button id="xferClose" class="icon-btn" title="关闭">✕</button>
+        </div>
+      </div>
+      <div id="xferBody" class="sheet-body xfer-body"></div>
+    </div>
   </div>
 
   <!-- 房间设置面板 -->
