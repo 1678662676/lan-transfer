@@ -210,17 +210,21 @@ const fastUploads = new Set()
 const batchQueue = new Map()
 let batchRunning = false
 let batchCurrent = null
+let fastIssue = ''
 const fast = setupFast({
   onState: s => {
     const bar = $('#fastStatus')
     bar.classList.toggle('hidden', !s.enabled)
     bar.textContent = s.enabled
-      ? `⚡ 局域网高速已启用 · 已准备 ${s.staged} 个文件${s.preparing ? ` · 正在准备 ${s.current ? s.current.name + ' ' + s.current.pct + '%' : s.preparing + ' 个'}` : ''}。实际线路显示在下载进度中。`
+      ? `⚡ 局域网高速已启用 · 已准备 ${s.staged} 个文件${s.preparing ? ` · 正在准备 ${s.current ? s.current.name + ' ' + s.current.pct + '%' : s.preparing + ' 个'}` : ''}。${fastIssue || '实际线路显示在下载进度中。'}`
       : ''
     $('#fastBtn').classList.toggle('fast-on', s.enabled)
   },
-  onStaged: () => publishFiles(),
-  onStageError: name => toast('高速暂存失败，仍可使用网页传输：' + name),
+  onStaged: () => { fastIssue = ''; publishFiles() },
+  onStageError: name => {
+    fastIssue = '暂存失败，请检查磁盘空间或重启助手。'
+    $('#fastStatus').textContent = '⚡ ' + name + ' 暂存失败，仍可使用网页传输。请检查磁盘空间或重启助手。'
+  },
   onProgress: (id, peer, bytes) => {
     const size = myFiles.get(id)?.file.size
     if (size) {
@@ -283,7 +287,11 @@ setInterval(checkFast, 15000)
 if (readStore('ld.fast') === '1') setTimeout(checkFast, 0)
 
 const peerOf = userId => room.getUsers()[userId]?.peerIds?.[0]
-const nameOf = userId => (userId === selfId ? myName : profileState.get(userId)?.name) || '未知设备'
+const nameOf = userId => {
+  const name = (userId === selfId ? myName : profileState.get(userId)?.name) || '未知设备'
+  const peers = Object.keys(room.getUsers()).filter(id => profileState.get(id)?.name === name)
+  return peers.length + Number(myName === name) > 1 ? name + ' · ' + String(userId).slice(-4) : name
+}
 
 // ===== 连接诊断 =====
 // 点状态灯或房间设置里的「连接诊断」打开；设备条上显示每台设备的连接方式
@@ -370,16 +378,12 @@ function renderPeers () {
     // 点击其他设备可发起通话
     const link = diag?.linkOf(uid)?.route
     chips.push(el('span', { class: 'peer callable', title: '点击发起语音或视频通话' + (link ? `（${link.label}）` : ''), onclick: () => callApi.openCallMenu(uid) },
-      icon(p?.device) + ' ' + (p?.name || '连接中…'),
+      icon(p?.device) + ' ' + (p?.name ? nameOf(uid) : '连接中…'),
       link ? el('span', { class: 'link-tag ' + link.key, text: link.label }) : null,
       el('span', { class: 'call-hint', text: '📞' })))
   }
   chips.push(el('span', { class: 'peer invite', onclick: openSheet }, '＋ 邀请设备'))
-  // 文件夹互访入口：有设备共享时显示数量
-  chips.push(el('span', { class: 'peer folders' + (fsShareCount ? ' has' : ''), title: '浏览、下载、上传对方共享的文件夹', onclick: () => $('#fsBtn').click() },
-    '📁 文件夹' + (fsShareCount ? ` ${fsShareCount}` : '')))
   // 传输列表、多选入口：内容由 renderXferChip / renderFeed 更新
-  chips.push(el('span', { id: 'xferChip', class: 'peer xfer-chip hidden', title: '查看正在下载、正在发送和已结束的传输', onclick: openXfer }))
   bar.replaceChildren(...chips)
   renderXferChip()
 }
@@ -903,7 +907,7 @@ async function loadChunk (e, idx, epoch) {
       if (stale()) return null
       if (!e.fastFailed) {
         e.fastFailed = true
-        e.routeNote = '局域网直传不可用，已回退 WebRTC'
+        e.routeNote = '局域网助手连接失败或对方未准备好，已回退 WebRTC'
         toast(e.routeNote)
         e.fastRelease?.()
         prepareLanes(e.f.id)
@@ -1093,10 +1097,10 @@ const clampPct = p => Math.max(0, Math.min(1, Number(p) || 0))
 function setDown (fileId, patch) {
   const next = { ...(downProg.get(fileId) || {}), ...patch }
   downProg.set(fileId, next)
-  if (next.status === 'done' || next.status === 'error') {
+  if (next.status === 'done') {
     setTimeout(() => {
       const s = downProg.get(fileId)?.status
-      if (s === 'done' || s === 'error') { downProg.delete(fileId); paintProgress(fileId); onTransferChange() }
+      if (s === 'done') { downProg.delete(fileId); paintProgress(fileId); onTransferChange() }
     }, 4000)
   }
   paintProgress(fileId)
@@ -1127,12 +1131,13 @@ function downInfo (fileId) {
   const d = downProg.get(fileId)
   if (!d) return null
   const pct = Math.round((d.pct || 0) * 100)
-  if (d.status === 'error') return { cls: 'error', pct: 1, acts: [], text: d.msg || '失败' }
+  if (d.status === 'error') return { cls: 'error', pct: d.pct || 0, acts: ['retry'], text: d.msg || '失败' }
   if (d.status === 'done') return { cls: 'done', pct: 1, acts: [], text: d.msg || '已完成' }
   if (d.status === 'paused') return { cls: 'paused', pct: d.pct || 0, acts: ['resume', 'cancel'], text: `已暂停 ${pct}% · ${d.msg}` }
   if (d.status === 'failed') return { cls: 'error', pct: d.pct || 0, acts: ['retry', 'cancel'], text: `下载中断 ${pct}% · ${d.msg}，可重试从断点继续` }
   const parts = ['接收中 ' + pct + '%']
   if (d.route) parts.push(d.route)
+  if (d.routeNote) parts.push(d.routeNote)
   if (d.speed > 0) parts.push(formatSize(Math.round(d.speed)) + '/s')
   if (d.speed > 0 && d.eta > 0 && d.pct < 1) parts.push('剩余 ' + formatEta(d.eta))
   return { cls: '', pct: d.pct || 0, acts: inflight.has(fileId) ? ['pause', 'cancel'] : [], text: parts.join(' · ') }
@@ -1164,6 +1169,11 @@ function runAct (act, fileId) {
     const e = inflight.get(fileId)
     if (e?.done.size && !confirm('取消会丢弃已接收的进度。想保留进度可以选择暂停。确定取消？')) return
     cancelFetch(fileId)
+  }
+  else if (act === 'retry' && !inflight.has(fileId)) {
+    const item = feedItemOf(fileId)
+    if (item) downloadItem(item)
+    else toast('对方已不再共享这个文件')
   }
   else if (act === 'resume' || act === 'retry') userResume(fileId)
   else if (act === 'stop') {
@@ -1361,6 +1371,7 @@ function xferRow (key, { icon, name, sub, info, acts, onAct }) {
 const feedItemOf = fileId => lastFlat.find(i => i.type === 'file' && !i.mine && i.f.id === fileId)
 
 function renderXfer () {
+  $('#batchCancel').classList.toggle('hidden', !batchRunning && !batchQueue.size)
   const box = $('#xferBody')
   const used = new Set()
   const secs = []
@@ -1446,8 +1457,15 @@ function openXfer () {
   $('#xferSheet').classList.remove('hidden')
   renderXfer()
 }
+$('#xferChip').addEventListener('click', openXfer)
 function closeXfer () { $('#xferSheet').classList.add('hidden') }
 $('#xferClose').addEventListener('click', closeXfer)
+$('#batchCancel').addEventListener('click', () => {
+  if (!confirm('取消当前批量下载及剩余队列？已完成的文件会保留。')) return
+  batchQueue.clear()
+  if (batchCurrent && inflight.has(batchCurrent)) cancelFetch(batchCurrent)
+  onTransferChange()
+})
 $('#xferSheet').addEventListener('click', e => { if (e.target.id === 'xferSheet') closeXfer() })
 $('#xferClear').addEventListener('click', () => {
   xferHistory.length = 0
@@ -1495,8 +1513,6 @@ function applySelection () {
   const remote = files.filter(i => !i.mine).length
   const mine = files.length - remote
   $('#selectCount').textContent = `已选 ${files.length} 个`
-  const all = lastFlat.filter(i => i.type === 'file')
-  $('#selectAllBtn').textContent = all.length && all.every(i => selected.has(i.f.id)) ? '取消全选' : '全选'
   $('#selectDlBtn').disabled = !remote
   $('#selectDlBtn').textContent = remote ? `下载（${remote}）` : '下载'
   $('#selectRmBtn').disabled = !mine
@@ -1562,13 +1578,6 @@ $('#feed').addEventListener('contextmenu', e => {
   if (e.target.closest('.file-item') && (pressStart || Date.now() < suppressFileClickUntil)) e.preventDefault()
 })
 
-$('#selectAllBtn').addEventListener('click', () => {
-  const ids = lastFlat.filter(i => i.type === 'file').map(i => i.f.id)
-  const all = ids.length && ids.every(id => selected.has(id))
-  selected.clear()
-  if (!all) for (const id of ids) selected.add(id)
-  applySelection()
-})
 $('#selectDoneBtn').addEventListener('click', () => setSelecting(false))
 $('#selectDlBtn').addEventListener('click', () => {
   const list = lastFlat.filter(i => i.type === 'file' && !i.mine && selected.has(i.f.id))
@@ -1820,11 +1829,7 @@ async function downloadMany (list) {
       batchQueue.delete(id)
       batchCurrent = id
       onTransferChange()
-      if (await downloadItem(m, false) === 'cancelled') {
-        if (batchQueue.size) toast('批量下载已取消，剩余文件已移出队列')
-        batchQueue.clear()
-        break
-      }
+      await downloadItem(m, false)
     }
   } finally {
     batchCurrent = null
@@ -1834,12 +1839,76 @@ async function downloadMany (list) {
 }
 const downloadAlbum = a => downloadMany(a.members)
 
+function chooseLargeSave (file) {
+  if (readStore('ld.largeSave') === 'browser') return Promise.resolve('browser')
+  const dialog = $('#saveChoice')
+  const disk = $('#saveDisk')
+  $('#saveChoiceInfo').textContent = file.name + ' · ' + formatSize(file.size)
+  $('#saveRemember').checked = false
+  disk.classList.toggle('hidden', typeof window.showSaveFilePicker !== 'function')
+  return new Promise(resolve => {
+    function finish (value) {
+      disk.onclick = $('#saveBrowser').onclick = $('#saveBack').onclick = dialog.oncancel = null
+      dialog.close()
+      resolve(value)
+    }
+    disk.onclick = async () => {
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: safeFileName(file.name) })
+        finish(handle)
+      } catch (e) {
+        if (e.name !== 'AbortError') $('#saveChoiceInfo').textContent = '无法选择位置，请使用浏览器下载。'
+      }
+    }
+    $('#saveBrowser').onclick = () => {
+      if ($('#saveRemember').checked) writeStore('ld.largeSave', 'browser')
+      finish('browser')
+    }
+    $('#saveBack').onclick = () => finish(null)
+    dialog.oncancel = e => { e.preventDefault(); finish(null) }
+    dialog.showModal()
+  })
+}
+
+function confirmRedownload (id) {
+  const node = nodeCache.get(albumOf.get(id))?.node || nodeCache.get('f:' + id)?.node
+  const actions = node?.querySelector('.card-actions')
+  if (!actions) return Promise.resolve(confirm('这个文件已下载过，要重新下载吗？'))
+  return new Promise(resolve => {
+    const original = [...actions.childNodes]
+    const finish = value => { actions.replaceChildren(...original); resolve(value) }
+    actions.replaceChildren(
+      el('button', { class: 'link-btn', text: '重新下载', onclick: () => finish(true) }),
+      el('button', { class: 'link-btn', text: '返回', onclick: () => finish(false) })
+    )
+  })
+}
+
+async function fileHandleWriter (handle) {
+  const stream = await handle.createWritable()
+  return {
+    writeChunk: (pos, data) => stream.write({ type: 'write', position: pos, data }),
+    close: () => stream.close(),
+    abort: () => stream.abort().catch(() => {})
+  }
+}
+
 // ask=false：批量下载时已统一确认过，不再逐个询问
 async function downloadItem (it, ask = true) {
   if (ask && !it.mine && !it.custom && downloaded.has(it.f.id) && !inflight.has(it.f.id) &&
-      !confirm(`「${it.f.name}」已经下载过，要再下载一次吗？`)) return 'skipped'
+      !await confirmRedownload(it.f.id)) return 'skipped'
   try {
     const dir = !it.mine && !it.custom && !inflight.has(it.f.id) ? await fsApi?.defaultDir(true) : null
+    if (!dir && !it.mine && !it.custom && !inflight.has(it.f.id) && it.f.size > MEMORY_WARN_BYTES) {
+      const choice = await chooseLargeSave(it.f)
+      if (!choice) return 'cancelled'
+      if (choice !== 'browser') {
+        await fetchFile(it.ownerId, it.f, () => fileHandleWriter(choice), 'download')
+        markDownloaded(it.f.id)
+        toast('已保存到「' + choice.name + '」')
+        return
+      }
+    }
     if (dir) {
       let w = null
       const cached = blobCache.get(it.f.id)
@@ -1860,14 +1929,14 @@ async function downloadItem (it, ask = true) {
       w.refresh()
       return
     }
-    if (!it.mine && !it.custom && it.f.size > MEMORY_WARN_BYTES) {
-      toast('文件较大：在「📁 文件夹」里把本机文件夹设为默认下载位置，可直接写入磁盘，更省内存')
-    }
     const blob = await getBlob(it, 'download')
     saveBlob(blob, it.f.name)
     if (!it.mine && !it.custom) markDownloaded(it.f.id)
   } catch (e) {
     if (e?.cancelled) { toast('已取消下载'); return 'cancelled' }
+    if (!it.mine && !it.custom && !inflight.has(it.f.id)) {
+      setDown(it.f.id, { status: 'error', msg: '下载失败：' + errText(e) })
+    }
     toast('下载失败：' + errText(e))
   }
 }

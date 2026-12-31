@@ -1713,6 +1713,9 @@ export function setupFolders (ctx) {
     const n = remoteShares().length
     onShareCount?.(n)
     $('#fsBtn .dot')?.classList.toggle('hidden', n === 0)
+    const badge = $('#fsBtn .dot')
+    if (badge) badge.textContent = n > 99 ? '99+' : String(n)
+    $('#fsBtn').setAttribute('aria-label', n ? `文件夹互访，${n} 个共享文件夹` : '文件夹互访')
     const sb = $('#fsSharesBtn')
     if (sb) sb.textContent = `📤 我共享的（${shares.size}${pendingShares.length && fsOk() ? ` · 待恢复 ${pendingShares.length}` : ''}）${sharesOpen ? ' ▴' : ' ▾'}`
     $('#fsView').classList.toggle('shares-open', sharesOpen)

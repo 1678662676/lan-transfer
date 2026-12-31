@@ -68,6 +68,7 @@ export function withTimeout (p, ms) {
 let toastTimer = 0
 export function toast (msg) {
   const t = $('#toast')
+  if (!t.classList.contains('hidden') && t.textContent === msg) return
   t.textContent = msg
   t.classList.remove('hidden')
   clearTimeout(toastTimer)

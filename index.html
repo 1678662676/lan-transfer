@@ -13,6 +13,17 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <dialog id="saveChoice">
+    <h3>选择大文件保存方式</h3>
+    <p id="saveChoiceInfo"></p>
+    <p>直接保存到磁盘可减少内存占用。</p>
+    <label><input type="checkbox" id="saveRemember"> 记住本次浏览器下载选择</label>
+    <div class="row">
+      <button id="saveDisk" class="btn primary">选择保存位置</button>
+      <button id="saveBrowser" class="btn">浏览器下载</button>
+      <button id="saveBack" class="btn">取消</button>
+    </div>
+  </dialog>
   <dialog id="fastDialog">
     <h3>局域网高速模式</h3>
     <p>双方 Windows 电脑都需运行便携助手。启用后，共享文件会复制到助手的临时目录。</p>
@@ -28,6 +39,7 @@
     <header class="topbar">
       <div class="brand">传输工具</div>
       <div class="top-actions">
+        <button id="xferChip" class="donate-trigger hidden" type="button" title="查看传输列表">⇅ 传输</button>
         <button id="fastBtn" class="donate-trigger" type="button" title="运行传输助手后启用">⚡ 局域网高速</button>
         <button id="selectTop" class="donate-trigger hidden" type="button">☑ 多选</button>
         <button id="installBtn" class="install-btn hidden" type="button" title="添加到主屏幕，像 App 一样打开">📲 安装</button>
@@ -57,7 +69,7 @@
 
     <!-- 底部输入栏 -->
     <footer class="composer">
-      <button id="fsBtn" class="icon-btn fs-btn" title="文件夹互访：浏览、下载、上传对方共享的文件夹">📁<span class="dot hidden"></span></button>
+      <button id="fsBtn" class="icon-btn fs-btn" aria-label="文件夹互访" title="文件夹互访：浏览、下载、上传对方共享的文件夹">📁<span class="dot hidden"></span></button>
       <label class="icon-btn" title="添加文件">
         <input id="fileInput" type="file" multiple hidden>
         <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -69,7 +81,6 @@
     <!-- 多选模式下替换输入栏 -->
     <footer id="selectBar" class="select-bar hidden">
       <span id="selectCount" class="select-count">已选 0 个</span>
-      <button id="selectAllBtn" class="btn small">全选</button>
       <button id="selectDlBtn" class="btn small primary">下载</button>
       <button id="selectRmBtn" class="btn small danger">移除</button>
       <button id="selectDoneBtn" class="btn small">完成</button>
@@ -83,6 +94,7 @@
         <b>⇅ 传输列表</b>
         <div class="row">
           <button id="xferClear" class="btn small">清空已结束</button>
+          <button id="batchCancel" class="btn small danger hidden">取消批量</button>
           <button id="xferClose" class="icon-btn" title="关闭">✕</button>
         </div>
       </div>
