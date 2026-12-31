@@ -6,6 +6,7 @@ import { setupCall } from './js/call.js'
 import { setupDiag } from './js/diag.js'
 import { setupInstall, takeSharedItems, setupNetBanner } from './js/mobile.js'
 import { setupFolders } from './js/folders.js'
+import { setupLanes } from './js/lanes.js'
 
 // 依赖优先使用仓库内 vendor/ 的固定版本，失败时再依次尝试多个 CDN
 const TRYSTERO_URLS = [
@@ -26,7 +27,9 @@ const QR_URLS = [
 const APP_ID = '1678662676/lan-transfer'
 const MAX_FILE_BYTES = 20 * 1024 * 1024 * 1024 // 单文件上限 20 GiB（分段传输，存到本机文件夹时不占内存）
 const MEMORY_WARN_BYTES = 1024 * 1024 * 1024 // 超过 1 GiB 且未设置默认下载文件夹时提示
-const DL_CONCURRENCY = 4 // 下载时同时在途的分段数
+const DL_CONCURRENCY = 4 // 下载时同时在途的分段数（单连接）
+const LANE_MIN_BYTES = 8 * 1024 * 1024 // 超过这个大小的文件启用多连接并行传输
+const SPEED_WINDOW_MS = 3000 // 速度按最近 3 秒统计
 const DL_RETRIES = 5 // 单个分段连续失败的重试次数
 const MAX_CLIPS = 50 // 文字记录最多保留条数
 const MAX_CLIP_CHARS = 10000 // 单条文字最大字符数
@@ -420,17 +423,22 @@ const chunkInflight = new Map() // 'fileId:idx' -> Promise<Uint8Array>
 
 // 提供方：按请求返回文件的一个分段，并按对方记录发送进度
 const upSeen = new Map() // 'fileId|peerId' -> { set, timer }
-rangeReq.onRequest(async (d, ctx) => {
-  const e = myFiles.get(d?.fileId)
+async function readMyChunk (fileId, idxRaw, peerId) {
+  const e = myFiles.get(fileId)
   if (!e) throw new Error('文件已移除')
-  const idx = Number(d.idx)
+  const idx = Number(idxRaw)
   const start = idx * CHUNK_BYTES
   if (!Number.isInteger(idx) || idx < 0 || (start >= e.file.size && !(idx === 0 && e.file.size === 0))) throw new Error('分段越界')
   const end = Math.min(e.file.size, start + CHUNK_BYTES)
   const buf = new Uint8Array(await e.file.slice(start, end).arrayBuffer())
-  trackUpload(d.fileId, ctx?.peerId || '?', idx, Math.max(1, Math.ceil(e.file.size / CHUNK_BYTES)))
+  trackUpload(fileId, peerId || '?', idx, Math.max(1, Math.ceil(e.file.size / CHUNK_BYTES)))
   return buf
-})
+}
+rangeReq.onRequest((d, ctx) => readMyChunk(d?.fileId, d?.idx, ctx?.peerId))
+
+// 大文件额外建立多条连接并行传输（同一连接的吞吐有上限）
+const lanes = setupLanes({ room, iceServers: ICE_SERVERS, readChunk: readMyChunk })
+window.__lanes = lanes // 便于测试和排查
 
 function trackUpload (fileId, peerId, idx, total) {
   const k = fileId + '|' + peerId
@@ -609,27 +617,50 @@ function fetchFile (ownerId, f, sinkFactory = null) {
   const total = Math.max(1, Math.ceil(f.size / CHUNK_BYTES))
   const entry = {
     ownerId, f, resolve, reject, promise, total, done: new Set(), next: 0, active: 0, paused: false,
-    toMemory: !sinkFactory, sinkP: Promise.resolve(sinkFactory ? sinkFactory() : memorySink(f.type)), retries: 0
+    toMemory: !sinkFactory, sinkP: Promise.resolve(sinkFactory ? sinkFactory() : memorySink(f.type)), retries: 0,
+    samples: [] // [时间, 累计字节]，用于计算速度
   }
   inflight.set(f.id, entry)
-  setDown(f.id, { pct: 0, status: 'active' })
-  entry.sinkP.then(() => pumpFetch(f.id), err => finishFetch(f.id, err))
+  setDown(f.id, { pct: 0, status: 'active', speed: 0 })
+  entry.sinkP.then(() => { pumpFetch(f.id); prepareLanes(f.id) }, err => finishFetch(f.id, err))
   return promise
+}
+
+// 大文件：建立额外连接，建好后提高并发；先用原通道开始传，不等待
+function prepareLanes (fileId) {
+  const e = inflight.get(fileId)
+  if (!e || e.f.size < LANE_MIN_BYTES) return
+  lanes.ensure(peerOf(e.ownerId)).then(() => pumpFetch(fileId)).catch(() => {})
+}
+
+function concurrencyOf (e) {
+  return Math.max(DL_CONCURRENCY, lanes.capacity(peerOf(e.ownerId)))
+}
+
+// 记录已收字节，按最近几秒计算速度（字节/秒）
+function noteSpeed (e, bytes) {
+  const now = Date.now()
+  const last = e.samples.length ? e.samples[e.samples.length - 1][1] : 0
+  e.samples.push([now, last + bytes])
+  while (e.samples.length > 2 && now - e.samples[0][0] > SPEED_WINDOW_MS) e.samples.shift()
+  const [t0, b0] = e.samples[0]
+  return now - t0 >= 500 ? ((last + bytes - b0) * 1000) / (now - t0) : 0
 }
 
 function pumpFetch (fileId) {
   const e = inflight.get(fileId)
   if (!e || e.paused) return
-  while (e.active < DL_CONCURRENCY) {
+  while (e.active < concurrencyOf(e)) {
     while (e.next < e.total && e.done.has(e.next)) e.next++
     if (e.next >= e.total) break
     const idx = e.next++
     e.active++
-    loadChunk(e, idx).then(() => {
+    loadChunk(e, idx).then(bytes => {
       e.active--
       e.retries = 0
       e.done.add(idx)
-      setDown(fileId, { pct: e.done.size / e.total })
+      const speed = noteSpeed(e, bytes)
+      setDown(fileId, speed ? { pct: e.done.size / e.total, speed } : { pct: e.done.size / e.total })
       if (e.done.size === e.total) finishFetch(fileId, null)
       else pumpFetch(fileId)
     }, err => {
@@ -646,14 +677,18 @@ async function loadChunk (e, idx) {
   const peerId = peerOf(e.ownerId)
   if (!peerId) { const err = new Error('对方已断开'); err.kind = 'disconnected'; throw err }
   const key = e.f.id + ':' + idx
+  const expect = Math.min(CHUNK_BYTES, e.f.size - idx * CHUNK_BYTES)
   let data = chunkCache.get(key)
   if (!data) {
-    data = await rangeReq.request({ fileId: e.f.id, idx }, { target: peerId, timeoutMs: REQ_TIMEOUT_MS })
+    // 优先走额外连接；没有可用连接或连接中途断开时改走原通道
+    const viaLane = lanes.request(peerId, e.f.id, idx, expect)
+    if (viaLane) data = await viaLane.catch(err => { if (err?.kind === 'lane') return null; throw err })
+    if (!data) data = await rangeReq.request({ fileId: e.f.id, idx }, { target: peerId, timeoutMs: REQ_TIMEOUT_MS })
     if (!(data instanceof Uint8Array)) throw new Error('分段数据无效')
   }
-  const expect = Math.min(CHUNK_BYTES, e.f.size - idx * CHUNK_BYTES)
   if (data.byteLength !== expect && e.f.size > 0) throw new Error('分段长度不一致')
   await (await e.sinkP).writeChunk(idx * CHUNK_BYTES, data)
+  return data.byteLength
 }
 
 function pauseFetch (fileId) {
@@ -669,8 +704,10 @@ function resumeFetch (fileId) {
   e.paused = false
   e.retries = 0
   e.next = 0
-  setDown(fileId, { status: 'active', msg: '' })
+  e.samples = []
+  setDown(fileId, { status: 'active', msg: '', speed: 0 })
   pumpFetch(fileId)
+  prepareLanes(fileId)
 }
 
 // 同一设备重新连上（网络恢复、手机回到前台）时继续暂停的下载
@@ -766,7 +803,7 @@ function progressInfo (fileId) {
     if (d.status === 'error') return { cls: 'error', pct: 1, text: d.msg || '失败' }
     if (d.status === 'done') return { cls: 'done', pct: 1, text: d.msg || '已完成' }
     if (d.status === 'paused') return { cls: 'paused', pct: d.pct || 0, text: `已暂停 ${Math.round((d.pct || 0) * 100)}% · ${d.msg}` }
-    return { cls: '', pct: d.pct || 0, text: '接收中 ' + Math.round((d.pct || 0) * 100) + '%' }
+    return { cls: '', pct: d.pct || 0, text: '接收中 ' + Math.round((d.pct || 0) * 100) + '%' + (d.speed > 0 ? ` · ${formatSize(Math.round(d.speed))}/s` : '') }
   }
   const u = upProg.get(fileId)
   if (u && u.size) {

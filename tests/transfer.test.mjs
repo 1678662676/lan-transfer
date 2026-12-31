@@ -110,6 +110,22 @@ try {
   const hSlowB = await B.evalJs(`(async()=>{const r=await navigator.storage.getDirectory();const d=await r.getDirectoryHandle('dl');for await(const [n] of d.entries()) if(n.startsWith('slow'))return __hashBuf(await (await (await d.getFileHandle(n)).getFile()).arrayBuffer());return 'missing'})()`)
   R.resumeHash = hSlowB === hSlow
   out(`续传后内容一致: ${R.resumeHash}（A=${hSlow} B=${hSlowB}）`)
+
+  // 5. 多连接并行：大文件下载时额外建立连接，进度显示实时速度，内容一致（A 端读取仍被放慢）
+  await A.evalJs(`(()=>{const orig=Blob.prototype.arrayBuffer;Blob.prototype.arrayBuffer=function(){return new Promise(r=>setTimeout(r,180)).then(()=>orig.call(this))};
+    const b=new Uint8Array(64*1024*1024);for(let i=0;i<b.length;i+=65536)crypto.getRandomValues(b.subarray(i,i+65536));window.__lane=b;
+    const dt=new DataTransfer();dt.items.add(new File([b],'lane.bin'));const inp=document.querySelector('#fileInput');inp.files=dt.files;inp.dispatchEvent(new Event('change'));return 1})()`)
+  const hLane = await A.evalJs('__hashBuf(window.__lane)')
+  await waitFor(B, "[...document.querySelectorAll('.file-name')].some(n=>n.textContent==='lane.bin')", 15000, 'B 看到 lane.bin')
+  await B.evalJs("[...document.querySelectorAll('.file-card')].find(c=>c.textContent.includes('lane.bin')).querySelector('.card-actions button').click(),1")
+  const laneText = "([...document.querySelectorAll('.file-card')].find(c=>c.textContent.includes('lane.bin'))?.querySelector('.prog-text')?.textContent||'')"
+  R.speedShown = await waitFor(B, `/接收中 \\d+% · [\\d.]+ (KB|MB)\\/s/.test(${laneText})`, 15000, '进度显示实时速度')
+  out('进度文字: ' + await B.evalJs(laneText))
+  R.lanesUsed = await waitFor(B, "window.__lanes.stats().pools.some(p=>p.lanes>0)", 20000, '大文件启用多连接并行传输')
+  R.laneDone = await waitFor(B, `/已保存到/.test(${laneText})`, 120000, 'lane.bin 下载完成')
+  const hLaneB = await B.evalJs(`(async()=>{const r=await navigator.storage.getDirectory();const d=await r.getDirectoryHandle('dl');return __hashBuf(await (await (await d.getFileHandle('lane.bin')).getFile()).arrayBuffer())})()`)
+  R.laneHash = hLaneB === hLane
+  out(`多连接下载内容一致: ${R.laneHash}，提供方连接数: ${await A.evalJs('JSON.stringify(window.__lanes.stats().served)')}`)
 } catch (e) { out('脚本异常: ' + (e.stack || e)) }
 out('结果: ' + JSON.stringify(R))
 process.exit(0)

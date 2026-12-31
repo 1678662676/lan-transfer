@@ -53,7 +53,8 @@ for (let i = 0; i < 40; i++) {
 }
 
 const filter = process.argv.slice(2)
-const tests = readdirSync(here).filter(f => f.endsWith('.test.mjs') && (!filter.length || filter.some(k => f.includes(k)))).sort()
+// *.bench.mjs（测速）只在按名字指定时运行
+const tests = readdirSync(here).filter(f => (f.endsWith('.test.mjs') || (filter.length && f.endsWith('.bench.mjs'))) && (!filter.length || filter.some(k => f.includes(k)))).sort()
 const summary = []
 for (const t of tests) {
   const t0 = Date.now()
