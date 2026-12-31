@@ -698,3 +698,12 @@ body.selecting #feed .file-item button { pointer-events: none; }
 .album-foot .file-info { flex: 1; }
 .prog.paused .prog-bar > div { background: var(--warn); }
 .prog.paused .prog-text { color: #a15c00; }
+dialog#fastDialog {
+  max-width: min(420px, calc(100vw - 32px));
+  border: 1px solid var(--border, #ddd);
+  border-radius: 14px;
+  padding: 20px;
+  color: inherit;
+  background: var(--bg, white);
+}
+dialog#fastDialog::backdrop { background: #0006; }

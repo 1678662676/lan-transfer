@@ -13,6 +13,30 @@
 - WebRTC 建立连接前需要交换一次连接信息，这一步借助 [Trystero](https://github.com/dmotz/trystero) 默认的公共 Nostr 中继完成。交换的内容会用房间号加密，中继看不到明文。
 - 同一局域网内的设备会直接走内网连接，速度取决于 Wi-Fi。
 
+## 可选的 Windows 局域网高速模式
+
+纯网页模式可直接使用，无需助手。高速模式要求传输双方的 Windows 电脑都运行
+`helper/bin/传输助手.exe`，并在网页顶栏点击「局域网高速」启用。
+浏览器可能询问是否允许访问本机，Windows 防火墙可能询问是否允许局域网连接。
+仅在可信的专用网络允许连接。
+
+启用后，网页会把自己共享的文件复制到助手的临时目录。请确保磁盘有足够空间。
+文件暂存完成后，双方助手通过固定端口 18766 使用证书指纹校验的 TLS 连接传输，
+网页通过本机 18765 端口访问助手。助手只提供本房间请求授权的暂存文件。
+关闭高速模式或移除共享文件会清理对应暂存。退出助手会清理临时目录。
+传输双方未启用助手、文件尚未暂存或局域网连接失败时，自动回退到 WebRTC。
+外网传输仍使用 WebRTC，高速模式不保证外网提速。
+
+助手为 Windows 64 位便携程序，未签名。可从源码自行构建。使用 Python 3、
+`cryptography` 和 `pyinstaller`，在项目根目录运行以下命令。
+
+```powershell
+python -m PyInstaller --onefile --name 传输助手 --distpath helper/bin helper/transfer_helper.py
+```
+
+当前只允许本站 GitHub Pages 和本机 8080 开发地址访问助手。如部署到其他域名，
+需要在 `helper/transfer_helper.py` 的 `ORIGINS` 中添加对应来源并重新打包。
+
 ## 部署到 GitHub Pages
 
 1. 在 GitHub 新建一个仓库，把本目录下的所有文件推上去。

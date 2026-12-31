@@ -7,6 +7,7 @@ import { setupDiag } from './js/diag.js'
 import { setupInstall, takeSharedItems, setupNetBanner } from './js/mobile.js'
 import { setupFolders } from './js/folders.js'
 import { setupLanes } from './js/lanes.js'
+import { setupFast } from './js/fast.js'
 
 // 依赖优先使用仓库内 vendor/ 的固定版本，失败时再依次尝试多个 CDN
 const TRYSTERO_URLS = [
@@ -189,6 +190,7 @@ const fileCtl = room.makeAction('file-ctl')
 const fileData = room.makeAction('file-data')
 const thumbReq = room.makeAction('thumb', { kind: 'request' })
 const rangeReq = room.makeAction('range', { kind: 'request' }) // 按分段取文件，用于边下边播
+const fastReq = room.makeAction('fast-lan', { kind: 'request' })
 
 let selfId = null
 let hasFileItems = false // 消息流里有文件时显示「多选」
@@ -204,6 +206,33 @@ let blobCacheBytes = 0
 const inflight = new Map() // fileId -> { ownerId, resolve, reject, promise, timer, started }
 const downProg = new Map() // fileId -> { pct, status, msg }
 const upProg = new Map() // fileId -> Map(key -> pct)
+const fast = setupFast({
+  onStaged: () => publishFiles(),
+  onStageError: name => toast('高速暂存失败，仍可使用网页传输：' + name),
+  onProgress: (id, peer, bytes) => {
+    const size = myFiles.get(id)?.file.size
+    if (size) setUp(id, peer, Math.min(1, bytes / size))
+  },
+  onEnd: (id, peer) => setUp(id, peer, null)
+})
+$('#fastBtn').addEventListener('click', async () => {
+  if (fast.enabled) {
+    await fast.disable()
+    publishFiles()
+    toast('已关闭高速模式')
+    return
+  }
+  $('#fastDialog').showModal()
+})
+$('#fastClose').addEventListener('click', () => $('#fastDialog').close())
+$('#fastEnable').addEventListener('click', async () => {
+  try {
+    await fast.enable()
+    $('#fastDialog').close()
+    for (const [id, entry] of myFiles) fast.stage(id, entry.file)
+    toast('高速模式已启用，正在暂存共享文件')
+  } catch { toast('未连接到助手，请先运行传输助手并允许浏览器访问本机') }
+})
 
 const peerOf = userId => room.getUsers()[userId]?.peerIds?.[0]
 const nameOf = userId => (userId === selfId ? myName : profileState.get(userId)?.name) || '未知设备'
@@ -233,6 +262,7 @@ function cleanFile (f) {
     h: num(f.h),
     dur: num(f.dur),
     thumb: f.thumb === true,
+    fast: f.fast === true,
     b: typeof f.b === 'string' && ID_RE.test(f.b) ? f.b : ''
   }
 }
@@ -328,7 +358,8 @@ profileState.onChange(() => { renderPeers(); renderFeed() })
 function myFileList () {
   return [...myFiles].map(([id, e]) => ({
     id, name: e.file.name, size: e.file.size, type: e.file.type, time: e.time,
-    w: e.w || 0, h: e.h || 0, dur: e.dur || 0, thumb: !!e.thumb, ...(e.b ? { b: e.b } : {})
+    w: e.w || 0, h: e.h || 0, dur: e.dur || 0, thumb: !!e.thumb, ...(e.b ? { b: e.b } : {}),
+    ...(fast.sizeOf(id) ? { fast: true } : {})
   }))
 }
 
@@ -362,12 +393,14 @@ async function addFiles (fileList) {
       break
     }
     if (entry.thumb) thumbUrls.set(id, URL.createObjectURL(entry.thumb))
+    fast.stage(id, file)
     publishFiles()
     renderFeed(true)
   }
 }
 
 function removeMyFile (id) {
+  fast.remove(id)
   const url = thumbUrls.get(id)
   if (url) URL.revokeObjectURL(url)
   thumbUrls.delete(id)
@@ -452,6 +485,7 @@ rangeReq.onRequest((d, ctx) => readMyChunk(d?.fileId, d?.idx, ctx?.peerId, d?.j)
 
 // 停止给某台设备发送某个文件（peerId 省略时停止给所有设备发送）
 function stopUpload (fileId, peerId = null) {
+  for (const g of fast.stop(fileId, peerId)) stoppedUploads.set(fileId + '|' + g.peer, g.transfer)
   for (const [k, s] of [...upSeen]) {
     const [fid, pid] = k.split('|')
     if (fid !== fileId || (peerId && pid !== peerId)) continue
@@ -461,6 +495,17 @@ function stopUpload (fileId, peerId = null) {
     setUp(fileId, pid, null)
   }
 }
+
+fastReq.onRequest(async (d, { peerId }) => {
+  if (!d || typeof d.fileId !== 'string' || typeof d.token !== 'string' ||
+      !ID_RE.test(d.token) || !userOfPeer(peerId)) throw new Error('请求无效')
+  const k = d.fileId + '|' + peerId
+  if (d.op === 'release') { fast.revoke(d.fileId, peerId, d.token); return { ok: true } }
+  if (d.op !== 'grant' || stoppedUploads.get(k) === d.token) throw new Error(STOPPED_MSG)
+  const g = await fast.grant(d.fileId, peerId, d.token)
+  if (!g) throw new Error('高速模式不可用')
+  return g
+})
 
 // 由 peerId 找到对应设备的 userId
 function userOfPeer (peerId) {
@@ -491,6 +536,8 @@ function trackUpload (fileId, peerId, idx, total, token = '') {
 }
 
 function chunkPut (key, data) {
+  const old = chunkCache.get(key)
+  if (old) { chunkCacheBytes -= old.byteLength; chunkCache.delete(key) }
   chunkCache.set(key, data)
   chunkCacheBytes += data.byteLength
   for (const [k, v] of chunkCache) {
@@ -603,6 +650,8 @@ function closeStream (id) {
 
 // ===== 文件拉取（下载和预览共用） =====
 function cachePut (fileId, blob) {
+  const old = blobCache.get(fileId)
+  if (old) { blobCacheBytes -= old.size; blobCache.delete(fileId) }
   blobCache.set(fileId, blob)
   blobCacheBytes += blob.size
   // 超出上限时淘汰最早的缓存，至少保留当前这一个
@@ -656,8 +705,9 @@ function fetchFile (ownerId, f, sinkFactory = null, purpose = 'preview') {
   promise.catch(() => {}) // 调用方各自处理；取消预览时没有人等待结果
   const total = Math.max(1, Math.ceil(f.size / CHUNK_BYTES))
   const entry = {
-    ownerId, f, resolve, reject, promise, total, done: new Set(), next: 0, active: 0, paused: false, failed: false,
-    toMemory: !sinkFactory, sinkP: Promise.resolve(sinkFactory ? sinkFactory() : memorySink(f.type)), retries: 0,
+    ownerId, f, resolve, reject, promise, total, done: new Set(), pending: new Set(), retry: new Set(), next: 0, active: 0, paused: false, failed: false,
+    window: DL_CONCURRENCY, tuneAt: 0, latency: 0, bestRate: 0, windowBytes: 0, failures: new Map(),
+    toMemory: !sinkFactory, sinkP: Promise.resolve(sinkFactory ? sinkFactory() : memorySink(f.type)),
     purposes: new Set([purpose]),
     ownerName: nameOf(ownerId), // 对方离线后传输列表仍能显示来源
     startedAt: Date.now(),
@@ -673,12 +723,33 @@ function fetchFile (ownerId, f, sinkFactory = null, purpose = 'preview') {
 // 大文件：建立额外连接，建好后提高并发；先用原通道开始传，不等待
 function prepareLanes (fileId) {
   const e = inflight.get(fileId)
-  if (!e || e.f.size < LANE_MIN_BYTES) return
-  lanes.ensure(peerOf(e.ownerId)).then(() => pumpFetch(fileId)).catch(() => {})
+  if (!e || e.f.size < LANE_MIN_BYTES || (fast.enabled && e.f.fast && !e.fastFailed)) return
+  lanes.ensure(peerOf(e.ownerId)).then(count => {
+    if (inflight.get(fileId) !== e || e.paused) return
+    if (count && !e.failures.size) e.window = Math.max(e.window, Math.min(12, lanes.capacity(peerOf(e.ownerId))))
+    pumpFetch(fileId)
+  }).catch(() => {})
 }
 
 function concurrencyOf (e) {
-  return Math.max(DL_CONCURRENCY, lanes.capacity(peerOf(e.ownerId)))
+  return Math.min(12, Math.max(2, e.window))
+}
+
+// 根据近期分段延迟和吞吐逐步调整并发，限制弱网和移动设备的压力。
+function tuneFetch (e, bytes, elapsed) {
+  if (elapsed > 0) e.latency = e.latency ? 0.8 * e.latency + 0.2 * elapsed : elapsed
+  const now = Date.now()
+  if (!e.tuneAt) e.tuneAt = now
+  e.windowBytes += bytes
+  const duration = now - e.tuneAt
+  if (duration < 1500) return
+  const rate = e.windowBytes * 1000 / duration
+  const cap = Math.min(12, Math.max(DL_CONCURRENCY, lanes.capacity(peerOf(e.ownerId)) + 4))
+  if (e.bestRate && rate < e.bestRate * 0.7) e.window = Math.max(2, Math.floor(e.window / 2))
+  else if ((!e.bestRate || rate >= e.bestRate * 0.9) && e.latency < 30000) e.window = Math.min(cap, e.window + 1)
+  e.bestRate = Math.max(rate, e.bestRate * 0.9)
+  e.tuneAt = now
+  e.windowBytes = 0
 }
 
 // 记录已收字节，按最近几秒计算速度（字节/秒）
@@ -695,15 +766,26 @@ function pumpFetch (fileId) {
   const e = inflight.get(fileId)
   if (!e || e.paused) return
   while (e.active < concurrencyOf(e)) {
-    while (e.next < e.total && e.done.has(e.next)) e.next++
-    if (e.next >= e.total) break
-    const idx = e.next++
+    let idx
+    for (const candidate of e.retry) {
+      e.retry.delete(candidate)
+      if (!e.done.has(candidate) && !e.pending.has(candidate)) { idx = candidate; break }
+    }
+    if (idx === undefined) {
+      while (e.next < e.total && (e.done.has(e.next) || e.pending.has(e.next))) e.next++
+      if (e.next >= e.total) break
+      idx = e.next++
+    }
+    e.pending.add(idx)
     e.active++
+    const started = Date.now()
     loadChunk(e, idx).then(bytes => {
       e.active--
+      e.pending.delete(idx)
       if (inflight.get(fileId) !== e || e.cancelled) return // 已取消或已结束
-      e.retries = 0
+      e.failures.delete(idx)
       e.done.add(idx)
+      tuneFetch(e, bytes, Date.now() - started)
       const speed = noteSpeed(e, bytes)
       const patch = { pct: e.done.size / e.total }
       if (speed) {
@@ -715,12 +797,19 @@ function pumpFetch (fileId) {
       else pumpFetch(fileId)
     }, err => {
       e.active--
+      e.pending.delete(idx)
       if (inflight.get(fileId) !== e || e.cancelled) return // 已取消或已结束
-      e.next = Math.min(e.next, idx) // 失败的分段稍后重试
+      e.window = Math.max(2, Math.floor(e.window / 2))
       if (!peerOf(e.ownerId) || err?.kind === 'disconnected') { pauseFetch(fileId); return }
       if (isFatal(err)) { finishFetch(fileId, err); return }
-      if (++e.retries > DL_RETRIES) { failFetch(fileId, err); return }
-      setTimeout(() => pumpFetch(fileId), 800 * e.retries)
+      const failures = (e.failures.get(idx) || 0) + 1
+      e.failures.set(idx, failures)
+      if (failures > DL_RETRIES) { failFetch(fileId, err); return }
+      setTimeout(() => {
+        if (inflight.get(fileId) !== e || e.done.has(idx) || e.pending.has(idx)) return
+        e.retry.add(idx)
+        pumpFetch(fileId)
+      }, 800 * failures)
     })
   }
 }
@@ -731,6 +820,26 @@ async function loadChunk (e, idx) {
   const key = e.f.id + ':' + idx
   const expect = Math.min(CHUNK_BYTES, e.f.size - idx * CHUNK_BYTES)
   let data = chunkCache.get(key)
+  if (!data && fast.enabled && e.f.fast && e.f.size >= LANE_MIN_BYTES && !e.fastFailed) {
+    if (!e.fastReader) {
+      e.fastReader = fastReq.request({ op: 'grant', fileId: e.f.id, token: e.token }, { target: peerId, timeoutMs: 5000 })
+        .then(g => {
+          e.fastRelease = () => fastReq.request({ op: 'release', fileId: e.f.id, token: e.token }, { target: peerId, timeoutMs: 5000 }).catch(() => {})
+          if (e.cancelled || inflight.get(e.f.id) !== e) { e.fastRelease(); throw new Error('下载已结束') }
+          return fast.reader(g, e.f.size)
+        })
+    }
+    try {
+      const read = await e.fastReader
+      data = await read(idx, CHUNK_BYTES)
+    } catch {
+      if (!e.fastFailed) {
+        e.fastFailed = true
+        e.fastRelease?.()
+        prepareLanes(e.f.id)
+      }
+    }
+  }
   if (!data) {
     // 优先走额外连接；没有可用连接或连接中途断开时改走原通道
     const viaLane = lanes.request(peerId, e.f.id, idx, expect, e.token)
@@ -795,7 +904,9 @@ function userResume (fileId) {
   const e = inflight.get(fileId)
   if (!e) return
   if (!peerOf(e.ownerId)) {
-    toast('对方不在线。若对方刷新过页面，需要对方重新发送这个文件')
+    // 刷新后身份会改变；名称相同只能作为重新进入的线索。
+    const reentered = Object.keys(room.getUsers()).some(id => id !== e.ownerId && profileState.get(id)?.name === e.ownerName)
+    toast(reentered ? '对方可能已重新进入，请让对方重新发送' : '对方不在线。若已重新进入，请让对方重新发送')
     return
   }
   resumeFetch(fileId)
@@ -806,9 +917,12 @@ function resumeFetch (fileId) {
   if (!e || !e.paused) return
   e.paused = false
   e.failed = false
-  e.retries = 0
+  e.failures.clear()
   e.next = 0
   e.samples = []
+  e.tuneAt = 0
+  e.windowBytes = 0
+  e.bestRate = 0
   setDown(fileId, { status: 'active', msg: '', speed: 0 })
   pumpFetch(fileId)
   prepareLanes(fileId)
@@ -823,6 +937,7 @@ async function finishFetch (fileId, err) {
   const e = inflight.get(fileId)
   if (!e) return
   inflight.delete(fileId)
+  e.fastRelease?.()
   const sink = await e.sinkP.catch(() => null)
   if (err) {
     if (err.cancelled) {
@@ -1267,6 +1382,12 @@ function applySelection () {
 
 // 多选模式下点卡片任意位置都是选择，不打开预览、不触发按钮
 $('#feed').addEventListener('click', e => {
+  if (Date.now() < suppressFileClickUntil) {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    suppressFileClickUntil = 0
+    return
+  }
   if (!selecting) return
   const node = e.target.closest('.file-item')
   e.preventDefault()
@@ -1277,6 +1398,38 @@ $('#feed').addEventListener('click', e => {
   for (const id of ids) all ? selected.delete(id) : selected.add(id)
   applySelection()
 }, true)
+
+// 触屏长按文件进入多选，移动手指滚动时取消长按。
+let pressTimer = 0
+let pressStart = null
+let suppressFileClickUntil = 0
+function clearFilePress () {
+  clearTimeout(pressTimer)
+  pressTimer = 0
+  pressStart = null
+}
+$('#feed').addEventListener('pointerdown', e => {
+  clearFilePress()
+  const node = e.target.closest('.file-item')
+  if (selecting || e.pointerType !== 'touch' || !node) return
+  pressStart = { x: e.clientX, y: e.clientY, id: e.pointerId }
+  pressTimer = setTimeout(() => {
+    if (!node.isConnected) { clearFilePress(); return }
+    setSelecting(true)
+    for (const id of String(node.dataset.fids || '').split(',').filter(Boolean)) selected.add(id)
+    applySelection()
+    suppressFileClickUntil = Date.now() + 1000
+    clearFilePress()
+  }, 550)
+}, { passive: true })
+window.addEventListener('pointermove', e => {
+  if (pressStart && e.pointerId === pressStart.id && Math.hypot(e.clientX - pressStart.x, e.clientY - pressStart.y) > 10) clearFilePress()
+}, { passive: true })
+window.addEventListener('pointerup', clearFilePress, { passive: true })
+window.addEventListener('pointercancel', clearFilePress, { passive: true })
+$('#feed').addEventListener('contextmenu', e => {
+  if (e.target.closest('.file-item') && (pressStart || Date.now() < suppressFileClickUntil)) e.preventDefault()
+})
 
 $('#selectAllBtn').addEventListener('click', () => {
   const ids = lastFlat.filter(i => i.type === 'file').map(i => i.f.id)
@@ -1813,7 +1966,7 @@ window.addEventListener('paste', e => {
 window.addEventListener('beforeunload', e => {
   const s = transferSummary()
   const stuck = xferDownloads().length
-  if (!myFiles.size && !s.uploads && !stuck) return
+  if (!s.uploads && !stuck) return
   const who = [...new Set([...upProg.keys()].flatMap(id => uploadsOf(id).map(u => u.name)))]
   const parts = []
   if (who.length) parts.push(`正在给 ${who.join('、')} 发送文件`)

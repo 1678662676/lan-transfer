@@ -3,6 +3,7 @@
 // 所有读写都按 1 MB 分段流式进行，不受内存大小限制
 
 const CHUNK = 1024 * 1024 // 分段大小
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024 * 1024
 const READ_AHEAD = 4 // 同时在途的读取分段数
 const WRITE_AHEAD = 3 // 同时在途的写入分段数
 const MAX_LIST = 5000 // 单个目录最多列出条目数
@@ -517,6 +518,9 @@ export function setupFolders (ctx) {
       const u = getUpload(header.uploadId, peerId)
       const pos = header.pos
       if (!Number.isSafeInteger(pos) || pos < 0) throw new Error('写入位置无效')
+      if (u.closing || pos % CHUNK !== 0 || pos >= u.size || payload.byteLength !== Math.min(CHUNK, u.size - pos)) throw new Error('写入范围无效')
+      if (u.parts.has(pos)) throw new Error('分段已写入')
+      u.parts.add(pos) // 在异步写入前占用位置，防止并发重复写入
       const copy = payload.slice() // 复制一份，避免底层缓冲被复用
       u.chain = u.chain.then(() => u.w.write({ type: 'write', position: pos, data: copy }))
       await u.chain
@@ -557,6 +561,7 @@ export function setupFolders (ctx) {
       }
       case 'wopen': {
         const { s, path } = requireShare(data, true)
+        if (!Number.isSafeInteger(data.size) || data.size < 0 || data.size > MAX_UPLOAD_BYTES) throw new Error('文件大小无效')
         if (!(await hasPerm(s.handle, 'readwrite'))) throw new Error('共享方需要重新授权写入')
         let mine = 0
         for (const u of uploads.values()) if (u.peerId === peerId) mine++
@@ -567,13 +572,16 @@ export function setupFolders (ctx) {
         const fh = await dir.getFileHandle(name, { create: true })
         const w = await fh.createWritable()
         const id = newId()
-        uploads.set(id, { w, dir, name, overwrite, chain: Promise.resolve(), peerId, uid: userId, shareId: s.id, label: labelOf(s, path, name), written: 0 })
+        uploads.set(id, { w, dir, name, overwrite, size: data.size, parts: new Set(), closing: false, chain: Promise.resolve(), peerId, uid: userId, shareId: s.id, label: labelOf(s, path, name), written: 0 })
         touchUpload(id)
         return { uploadId: id, name }
       }
       case 'wclose': {
         const u = getUpload(data.uploadId, peerId)
+        if (u.closing) throw new Error('上传正在关闭')
+        u.closing = true
         await u.chain
+        if (u.written !== u.size) { abortUpload(data.uploadId, '文件分段不完整'); throw new Error('文件分段不完整') }
         await u.w.close()
         uploads.delete(data.uploadId)
         clearTimeout(u.timer)
