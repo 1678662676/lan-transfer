@@ -2,13 +2,15 @@
 const BASE = 'http://127.0.0.1:18765'
 const BLOCK = 8 * 1024 * 1024
 
-export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
+export function setupFast ({ onProgress, onEnd, onStageError, onStaged, onState }) {
   let key = ''
   let generation = 0
   let queue = Promise.resolve()
+  let preparingFile = null
   const staged = new Map()
   const jobs = new Map()
   const grants = new Map()
+  function state () { onState?.({ enabled: !!key, staged: staged.size, preparing: jobs.size, current: preparingFile }) }
   const button = document.querySelector('#fastBtn')
   const label = () => {
     button.textContent = key ? '⚡ 高速已启用' : '⚡ 局域网高速'
@@ -24,6 +26,29 @@ export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
     if (!res.ok) throw new Error('助手连接失败')
     return res
   }
+  function uploadStage (file, signal) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      const abort = () => xhr.abort()
+      const finish = () => signal.removeEventListener('abort', abort)
+      xhr.open('POST', BASE + '/stage')
+      xhr.setRequestHeader('X-Transfer-Key', key)
+      xhr.upload.onprogress = e => {
+        if (!e.lengthComputable) return
+        const pct = Math.floor(e.loaded * 100 / e.total)
+        if (preparingFile && preparingFile.pct !== pct) { preparingFile.pct = pct; state() }
+      }
+      xhr.onload = () => {
+        finish()
+        if (xhr.status !== 200) { reject(new Error('暂存失败')); return }
+        try { resolve(JSON.parse(xhr.responseText)) } catch (err) { reject(err) }
+      }
+      xhr.onerror = xhr.onabort = () => { finish(); reject(new Error('暂存中断')) }
+      if (signal.aborted) { reject(new Error('暂存已取消')); return }
+      signal.addEventListener('abort', abort, { once: true })
+      xhr.send(file)
+    })
+  }
   async function enable () {
     const res = await fetch(BASE + '/session', { cache: 'no-store', signal: AbortSignal.timeout(5000) })
     if (!res.ok) throw new Error('助手未启动')
@@ -32,20 +57,33 @@ export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
     key = s.key
     generation++
     label()
+    state()
+  }
+  async function probe () {
+    const res = await fetch(BASE + '/session', { cache: 'no-store', signal: AbortSignal.timeout(5000) })
+    return res.ok && (await res.json()).version === 1
+  }
+  async function alive () {
+    if (!key) return false
+    const res = await fetch(BASE + '/session', { cache: 'no-store', signal: AbortSignal.timeout(5000) })
+    return res.ok && (await res.json()).key === key
   }
   function stage (id, file) {
     if (!key || staged.has(id) || jobs.has(id)) return
     const gen = generation
     const controller = new AbortController()
     jobs.set(id, controller)
+    state()
     queue = queue.catch(() => {}).then(async () => {
       if (!key || gen !== generation || controller.signal.aborted) return
-      const { id: localId } = await (await call('/stage', file, 'POST', controller.signal)).json()
+      preparingFile = { name: file.name, pct: 0 }
+      state()
+      const { id: localId } = await uploadStage(file, controller.signal)
       if (gen !== generation || controller.signal.aborted) {
         await call('/remove', { id: localId }).catch(() => {})
       } else { staged.set(id, localId); onStaged?.() }
     }).catch(err => { if (!controller.signal.aborted) onStageError?.(file.name, err) })
-      .finally(() => { if (jobs.get(id) === controller) jobs.delete(id) })
+      .finally(() => { if (jobs.get(id) === controller) jobs.delete(id); preparingFile = null; state() })
   }
   function remove (id) {
     jobs.get(id)?.abort()
@@ -54,6 +92,7 @@ export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
     staged.delete(id)
     if (localId && key) call('/remove', { id: localId }).catch(() => {})
     for (const [k, g] of grants) if (g.id === id) { revoke(id, g.peer); grants.delete(k) }
+    state()
   }
   async function disable () {
     generation++
@@ -64,6 +103,7 @@ export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
     grants.clear()
     key = ''
     label()
+    state()
   }
   async function grant (id, peer, transfer) {
     const localId = staged.get(id)
@@ -111,14 +151,14 @@ export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
     } catch { /* Helper may have stopped. */ }
     finally { polling = false }
   }, 1000)
-  function reader (g, size) {
+  function reader (g, size, signal) {
     const blocks = new Map()
     return async (idx, chunk) => {
       const start = Math.floor(idx * chunk / BLOCK) * BLOCK
       let p = blocks.get(start)
       if (!p) {
         const length = Math.min(BLOCK, size - start)
-        p = call('/pull', { ...g, start, length }).then(r => r.arrayBuffer()).then(buf => {
+        p = call('/pull', { ...g, start, length }, 'POST', signal).then(r => r.arrayBuffer()).then(buf => {
           if (buf.byteLength !== length) throw new Error('高速分段长度错误')
           return new Uint8Array(buf)
         }).catch(err => { blocks.delete(start); throw err })
@@ -131,6 +171,6 @@ export function setupFast ({ onProgress, onEnd, onStageError, onStaged }) {
       return data.subarray(offset, Math.min(offset + chunk, data.length))
     }
   }
-  return { get enabled () { return !!key }, enable, disable, stage, remove, grant, revoke, stop, reader,
+  return { get enabled () { return !!key }, enable, probe, alive, disable, stage, remove, grant, revoke, stop, reader,
     sizeOf: id => staged.has(id) }
 }

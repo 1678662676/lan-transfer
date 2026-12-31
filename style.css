@@ -707,3 +707,49 @@ dialog#fastDialog {
   background: var(--bg, white);
 }
 dialog#fastDialog::backdrop { background: #0006; }
+
+/* Keep transfer controls readable on narrow cards and touch screens. */
+.file-card { width: 460px; align-items: flex-start; }
+.file-card .file-info { align-self: center; }
+.file-card .card-actions { align-self: center; }
+.file-item.is-transferring .file-card .card-actions,
+.file-item.is-transferring .media-foot .card-actions { display: none; }
+.prog { margin-top: 8px; }
+.prog-bar { height: 5px; }
+.prog-row { flex-wrap: wrap; gap: 4px 8px; }
+.prog-row .prog-text { flex: 1 1 100%; line-height: 1.5; }
+.prog-acts { flex-wrap: wrap; gap: 6px; }
+.prog-act, .xfer-act {
+  min-height: 32px; padding: 4px 10px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--card);
+}
+.prog-act.prog-pause, .prog-act.prog-resume, .prog-act.prog-retry,
+.xfer-pause, .xfer-resume, .xfer-retry { color: var(--primary); }
+.prog-act.danger, .xfer-act.danger { color: var(--err); }
+.file-item.is-transferring .file-card { align-items: flex-start; }
+.file-item.is-transferring .file-card .file-info { align-self: flex-start; }
+.fast-status {
+  padding: 8px 14px; background: #e9f8ef; color: #17613b;
+  font-size: 13px; border-bottom: 1px solid #bce5cb;
+}
+.donate-trigger.fast-on { color: #17613b; background: #e9f8ef; border-color: #91cbaa; }
+#fastProbe { padding: 8px 10px; background: var(--bg); border-radius: 8px; }
+#selectTop[aria-pressed="true"] { color: var(--primary); background: var(--primary-soft); }
+body.selecting .album-cell.cell-selected { outline: 3px solid var(--primary); outline-offset: -3px; }
+body.selecting .album-cell.cell-selected::after {
+  content: '✓'; position: absolute; top: 4px; right: 4px; z-index: 2;
+  width: 22px; height: 22px; border-radius: 50%; background: var(--primary);
+  color: white; text-align: center; font-size: 14px; line-height: 22px;
+}
+body.selecting .file-item.part-selected .bubble { outline: 2px dashed var(--primary); }
+body.selecting .file-item:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.xfer-acts { flex-direction: row; flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 600px) {
+  .topbar { flex-wrap: wrap; gap: 8px; }
+  .top-actions { flex-wrap: wrap; gap: 6px; }
+  .file-card { width: min(460px, 100%); gap: 8px; }
+  .file-card .thumb { width: 36px; height: 36px; }
+  .prog-act, .xfer-act { min-height: 38px; }
+  .xfer-row { flex-wrap: wrap; }
+  .xfer-acts { margin-left: auto; }
+}

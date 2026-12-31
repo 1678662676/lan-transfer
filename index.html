@@ -17,9 +17,10 @@
     <h3>局域网高速模式</h3>
     <p>双方 Windows 电脑都需运行便携助手。启用后，共享文件会复制到助手的临时目录。</p>
     <p>允许浏览器访问本机。防火墙如有提示，仅在可信专用网络允许。</p>
+    <p id="fastProbe" role="status">正在连接本机助手…</p>
     <p><a href="./helper/bin/传输助手.exe" download>下载 Windows 传输助手</a></p>
     <div class="top-actions">
-      <button id="fastEnable" class="btn primary" type="button">助手已运行，启用</button>
+      <button id="fastEnable" class="btn primary" type="button">启用高速模式</button>
       <button id="fastClose" class="btn" type="button">取消</button>
     </div>
   </dialog>
@@ -28,6 +29,7 @@
       <div class="brand">传输工具</div>
       <div class="top-actions">
         <button id="fastBtn" class="donate-trigger" type="button" title="运行传输助手后启用">⚡ 局域网高速</button>
+        <button id="selectTop" class="donate-trigger hidden" type="button">☑ 多选</button>
         <button id="installBtn" class="install-btn hidden" type="button" title="添加到主屏幕，像 App 一样打开">📲 安装</button>
         <button id="donateBtn" class="donate-trigger" type="button" title="觉得好用可以赞赏作者">☕ 赞赏</button>
         <button id="roomBtn" class="room-chip" title="房间设置">
@@ -37,6 +39,7 @@
         </button>
       </div>
     </header>
+    <div id="fastStatus" class="fast-status hidden" role="status"></div>
 
     <!-- 在线设备条 -->
     <nav id="peerBar" class="peer-bar"></nav>
