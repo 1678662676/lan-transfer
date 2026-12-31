@@ -657,6 +657,7 @@ function pumpFetch (fileId) {
     e.active++
     loadChunk(e, idx).then(bytes => {
       e.active--
+      if (inflight.get(fileId) !== e) return // 已取消或已结束
       e.retries = 0
       e.done.add(idx)
       const speed = noteSpeed(e, bytes)
@@ -665,6 +666,7 @@ function pumpFetch (fileId) {
       else pumpFetch(fileId)
     }, err => {
       e.active--
+      if (inflight.get(fileId) !== e) return // 已取消或已结束
       e.next = Math.min(e.next, idx) // 失败的分段稍后重试
       if (!peerOf(e.ownerId) || err?.kind === 'disconnected') { pauseFetch(fileId); return }
       if (err?.message === '文件已移除' || ++e.retries > DL_RETRIES) { finishFetch(fileId, err); return }
@@ -687,8 +689,19 @@ async function loadChunk (e, idx) {
     if (!(data instanceof Uint8Array)) throw new Error('分段数据无效')
   }
   if (data.byteLength !== expect && e.f.size > 0) throw new Error('分段长度不一致')
+  if (e.cancelled) return 0 // 取消后到达的数据不再写入
   await (await e.sinkP).writeChunk(idx * CHUNK_BYTES, data)
   return data.byteLength
+}
+
+// 用户取消下载：停止拉取，丢弃已收到的部分（写入文件夹的半成品由 sink.abort 清理）
+function cancelFetch (fileId) {
+  const e = inflight.get(fileId)
+  if (!e) return
+  e.cancelled = true
+  const err = new Error('已取消')
+  err.cancelled = true
+  finishFetch(fileId, err)
 }
 
 function pauseFetch (fileId) {
@@ -721,8 +734,15 @@ async function finishFetch (fileId, err) {
   inflight.delete(fileId)
   const sink = await e.sinkP.catch(() => null)
   if (err) {
+    if (err.cancelled) {
+      // 取消时立即收起进度条，不显示成失败
+      downProg.delete(fileId)
+      paintProgress(fileId)
+      if (viewerItem?.f.id === fileId) paintViewerProgress()
+    } else {
+      setDown(fileId, { status: 'error', msg: errText(err) })
+    }
     await sink?.abort().catch(() => {})
-    setDown(fileId, { status: 'error', msg: errText(err) })
     e.reject(err)
     return
   }
@@ -802,8 +822,8 @@ function progressInfo (fileId) {
   if (d) {
     if (d.status === 'error') return { cls: 'error', pct: 1, text: d.msg || '失败' }
     if (d.status === 'done') return { cls: 'done', pct: 1, text: d.msg || '已完成' }
-    if (d.status === 'paused') return { cls: 'paused', pct: d.pct || 0, text: `已暂停 ${Math.round((d.pct || 0) * 100)}% · ${d.msg}` }
-    return { cls: '', pct: d.pct || 0, text: '接收中 ' + Math.round((d.pct || 0) * 100) + '%' + (d.speed > 0 ? ` · ${formatSize(Math.round(d.speed))}/s` : '') }
+    if (d.status === 'paused') return { cls: 'paused', cancel: true, pct: d.pct || 0, text: `已暂停 ${Math.round((d.pct || 0) * 100)}% · ${d.msg}` }
+    return { cls: '', cancel: inflight.has(fileId), pct: d.pct || 0, text: '接收中 ' + Math.round((d.pct || 0) * 100) + '%' + (d.speed > 0 ? ` · ${formatSize(Math.round(d.speed))}/s` : '') }
   }
   const u = upProg.get(fileId)
   if (u && u.size) {
@@ -823,8 +843,10 @@ function paintProgress (fileId) {
   box.classList.toggle('hidden', !info)
   if (!info) return
   box.className = 'prog ' + info.cls
+  box.dataset.fid = fileId
   box.querySelector('.prog-bar > div').style.width = Math.round(info.pct * 100) + '%'
   box.querySelector('.prog-text').textContent = info.text
+  box.querySelector('.prog-cancel')?.classList.toggle('hidden', !info.cancel)
 }
 
 // ===== 消息流 =====
@@ -966,6 +988,19 @@ function buildThumb (it) {
   )
 }
 
+// 卡片上的进度条；下载中或暂停时显示「取消」，取消的是当前显示进度的那个文件（相册里是正在下载的那张）
+function progBox () {
+  const box = el('div', { class: 'prog hidden' }, el('div', { class: 'prog-bar' }, el('div')))
+  const cancel = el('button', {
+    class: 'link-btn prog-cancel hidden',
+    text: '取消',
+    title: '取消下载',
+    onclick: ev => { ev.stopPropagation(); if (box.dataset.fid) cancelFetch(box.dataset.fid) }
+  })
+  box.append(el('div', { class: 'prog-row' }, el('div', { class: 'prog-text' }), cancel))
+  return box
+}
+
 function buildFile (it, owner) {
   const f = it.f
   const sub = [formatSize(f.size)]
@@ -973,7 +1008,7 @@ function buildFile (it, owner) {
   const info = el('div', { class: 'file-info' },
     el('div', { class: 'file-name', title: f.name, text: f.name }),
     el('div', { class: 'file-sub', text: sub.join(' · ') }),
-    el('div', { class: 'prog hidden' }, el('div', { class: 'prog-bar' }, el('div')), el('div', { class: 'prog-text' }))
+    progBox()
   )
   const actions = el('div', { class: 'card-actions' },
     it.mine
@@ -1011,7 +1046,7 @@ function buildAlbum (a, owner) {
   const info = el('div', { class: 'file-info' },
     el('div', { class: 'file-name', text: desc }),
     el('div', { class: 'file-sub', text: formatSize(size) }),
-    el('div', { class: 'prog hidden' }, el('div', { class: 'prog-bar' }, el('div')), el('div', { class: 'prog-text' })))
+    progBox())
   const act = a.mine
     ? el('button', { class: 'link-btn danger', text: '全部移除', onclick: () => { for (const m of ms) removeMyFile(m.f.id) } })
     : el('button', { class: 'link-btn', text: '全部下载', onclick: () => downloadAlbum(a) })
@@ -1022,7 +1057,9 @@ function buildAlbum (a, owner) {
 
 // 相册依次下载，避免一次占满带宽
 async function downloadAlbum (a) {
-  for (const m of a.members) await downloadItem(m)
+  for (const m of a.members) {
+    if (await downloadItem(m) === 'cancelled') break // 取消其中一张时，剩下的也不再下载
+  }
 }
 
 async function downloadItem (it) {
@@ -1053,6 +1090,7 @@ async function downloadItem (it) {
     const blob = await getBlob(it)
     saveBlob(blob, it.f.name)
   } catch (e) {
+    if (e?.cancelled) { toast('已取消下载'); return 'cancelled' }
     toast('下载失败：' + errText(e))
   }
 }

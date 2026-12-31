@@ -126,6 +126,22 @@ try {
   const hLaneB = await B.evalJs(`(async()=>{const r=await navigator.storage.getDirectory();const d=await r.getDirectoryHandle('dl');return __hashBuf(await (await (await d.getFileHandle('lane.bin')).getFile()).arrayBuffer())})()`)
   R.laneHash = hLaneB === hLane
   out(`多连接下载内容一致: ${R.laneHash}，提供方连接数: ${await A.evalJs('JSON.stringify(window.__lanes.stats().served)')}`)
+
+  // 6. 取消下载：下载中点「取消」，进度条收起，文件夹里不留半成品，之后可以重新下载
+  const cancelCard = "[...document.querySelectorAll('.file-card')].find(c=>c.textContent.includes('lane.bin'))"
+  const countLane = `(async()=>{const r=await navigator.storage.getDirectory();const d=await r.getDirectoryHandle('dl');let n=0;for await(const [k] of d.entries()) if(k.startsWith('lane'))n++;return n})()`
+  const before = await B.evalJs(countLane)
+  await B.evalJs(`${cancelCard}.querySelector('.card-actions button').click(),1`)
+  R.cancelShown = await waitFor(B, `(()=>{const b=${cancelCard}.querySelector('.prog-cancel');return b&&!b.classList.contains('hidden')&&/接收中/.test(${laneText})})()`, 15000, '下载中显示「取消」按钮')
+  await B.evalJs(`${cancelCard}.querySelector('.prog-cancel').click(),1`)
+  R.cancelHidden = await waitFor(B, `${cancelCard}.querySelector('.prog').classList.contains('hidden')&&document.querySelector('#toast').textContent.includes('已取消下载')`, 5000, '取消后进度条收起并提示')
+  await sleep(1500)
+  R.cancelClean = (await B.evalJs(countLane)) === before
+  // 还有分段在写入或进度被更新时进度条会重新出现
+  R.cancelStopped = await B.evalJs(`${cancelCard}.querySelector('.prog').classList.contains('hidden')`)
+  out(`取消后没有残留文件: ${R.cancelClean}，没有继续下载: ${R.cancelStopped}`)
+  await B.evalJs(`${cancelCard}.querySelector('.card-actions button').click(),1`)
+  R.redownload = await waitFor(B, `/已保存到/.test(${laneText})`, 120000, '取消后可以重新下载')
 } catch (e) { out('脚本异常: ' + (e.stack || e)) }
 out('结果: ' + JSON.stringify(R))
 process.exit(0)
